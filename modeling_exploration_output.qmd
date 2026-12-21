@@ -1,0 +1,1208 @@
+---
+title: "Modeling Exploration and Output"
+format: pdf
+editor_options: 
+  chunk_output_type: console
+---
+# Overview
+
+This document explores EMS incident data and builds models to predict call volume
+and whether a "second call" occurs. The workflow is:
+
+1. **Data prep**: parse dates, build calendar features, flag second calls
+2. **Exploration**: monthly time series, then split transfers from 911 calls
+3. **Call volume patterns**: day of week, month, season, time of day
+4. **Second-call patterns**: same breakdowns, restricted to second calls
+5. **Feature engineering**: shift definitions, daily/shift collapsing, weather
+6. **Exploratory modeling**: random forests, gradient boosted trees, second-call classifiers
+7. **Presentation models and figures**: cleaner final versions and the plots used in slides
+8. **Extra experiments**: discrete-count forest
+
+# 0. Setup
+
+```{r setup-expectations, messgae = F}
+# load in packages and data
+library(tis)
+library(tidyverse)
+library(lubridate)
+library(openmeteo)
+library(hms)
+library(caret)
+data <- read_csv("modeling_data1.csv")
+```
+
+# 1. Data preparation
+
+## 1.1 Calendar features and second-call flag
+
+```{r build-all-incidents}
+# create seasons, dotw, weekend, and holiday cols
+seasons <- c("Spring", "Summer", "Fall", "Winter")   # factor level order used everywhere below
+
+all_incidents <- data |>
+  mutate(`Incident Date` = mdy(`Incident Date`),               # parse text date
+         day_of_week = wday(`Incident Date`, label = TRUE),
+         is_weekend = wday(`Incident Date`) %in% c(1, 7),      # 1 = Sunday, 7 = Saturday
+         is_holiday = isHoliday(`Incident Date`),
+         Month = factor(month(`Incident Date`)),
+         Season = case_when(month(`Incident Date`) %in% c(12, 1, 2) ~ "Winter",
+                            month(`Incident Date`) %in% c(3, 4, 5) ~ "Spring",
+                            month(`Incident Date`) %in% c(6, 7, 8) ~ "Summer",
+                            month(`Incident Date`) %in% c(9, 10, 11) ~ "Fall"),
+         Season = factor(Season, levels = seasons),
+         # is_second_call = 1 if the incident looks like a second call / call-in / mutual aid
+         # (i.e. NOT a call handled by the unit's normal on-shift crew). Any of:
+         #   - EMS shift says "No Shift" (second call / call-in transfer)
+         #   - unit capability is "Call Turn Over / Mutual Aid"
+         #   - a 911 scene response or mutual aid handled as First Response (ALS or BLS)
+         is_second_call = case_when(`EMS Shift (itResponse.005)` == "No Shift (Second Call/Call-In Transfer)" ~ 1,
+                                    `EMS Shift (itResponse.005)` == "No Shift (Second Call)" ~ 1,
+                                    `Capability of Unit (eResponse.07)` == "Call Turn Over / Mutual Aid" ~ 1,
+                                    ((`Type of Call (eResponse.05)` == "911 Response (Scene)" | 
+                                       `Type of Call (eResponse.05)` == "Mutual Aid") & 
+                                      (`Capability of Unit (eResponse.07)` == "First Response (ALS)" | 
+                                         `Capability of Unit (eResponse.07)` == "First Response (BLS)") ~ 1),
+                                    TRUE ~ 0))
+```
+
+## 1.2 Quick check: mean and standard deviation of daily call counts
+
+```{r daily-mean-sd}
+# Count calls per day, fill in days with zero calls, then take the SD of the daily counts
+all_incidents |>
+  group_by(`Incident Date`) |>
+  summarise(
+    n_calls = n()
+  ) |>
+  complete(
+    `Incident Date` = seq(min(`Incident Date`), max(`Incident Date`), by = "day"),
+    fill = list(n_calls = 0L)
+  ) |>
+  pull(n_calls) |>
+  mean()
+all_incidents |>
+  group_by(`Incident Date`) |>
+  summarise(
+    n_calls = n()
+  ) |>
+  complete(
+    `Incident Date` = seq(min(`Incident Date`), max(`Incident Date`), by = "day"),
+    fill = list(n_calls = 0L)
+  ) |>
+  pull(n_calls) |>
+  sd()
+```
+
+# 2. Exploring the data
+
+## 2.1 Time series of all calls
+
+```{r all-calls-timeseries}
+# Monthly incident counts. Data is cut off before Nov 2026 (the last month is incomplete).
+# Dashed vertical line marks Jan 1, 2024, where the volume spike begins.
+all_incidents |>
+  filter(`Incident Date` < mdy("11-01-2026")) |>
+  count(period = floor_date(`Incident Date`, "month")) |>
+  ggplot() +
+  geom_line(aes(x = period, y = n)) +
+  scale_x_date(date_breaks = "4 month", date_labels = "%b %y") +
+  geom_vline(xintercept = mdy("01-01-2024"), linetype = "dashed", color = "#00538F", linewidth = 1.5) +
+  labs(
+    x = "Date",
+    y = "Count",
+    title = "Incident Counts by Month (2021-Present)"
+  ) +
+  theme_minimal(base_size = 25) + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+```
+
+## 2.2 Why the 2024 spike? Separate transfers from 911 calls
+
+Hypothesis: the squad changed how it takes transfers and how those are logged. To check,
+split incidents into **transfers** and **911 calls** and plot each. The 911 series is the one we
+model; transfers are filtered out.
+
+```{r split-transfers-911}
+# create transfer dataset (interfacility / routine medical transports)
+all_transfers <- all_incidents |>
+  filter(
+    (`Type of Call (eResponse.05)` %in% c("Hospital to Non-Hospital Facility Transfer",
+        "Interfacility Transport", "Other Routine Medical Transport", 
+        "Interfacility Transport (Routine)", "Interfacility Transport Hospital to Hospital",
+        "Medical Transport", "Interfacility Transfer (Unscheduled)")
+     )
+    )
+
+# create 911 dataset (everything that is neither a transfer nor a standby)
+all_911 <- all_incidents |>
+  filter(
+    !(`Type of Call (eResponse.05)` %in% c("Standby", "Hospital to Non-Hospital Facility Transfer",
+        "Interfacility Transport", "Other Routine Medical Transport", "Interfacility Transport (Routine)",
+        "Interfacility Transport Hospital to Hospital", "Medical Transport", 
+        "Interfacility Transfer (Unscheduled)")
+      )
+    )
+```
+
+```{r transfers-911-timeseries}
+# transfer time series (shows the 2024 jump)
+all_transfers |>
+  filter(`Incident Date` < mdy("11-01-2026")) |>
+  count(period = floor_date(`Incident Date`, "month")) |>
+  ggplot() +
+  geom_line(aes(x = period, y = n)) +
+  scale_x_date(
+    breaks = seq(as.Date("2021-01-01"), Sys.Date(), by = "4 months"),
+    date_labels = "%b %y"
+  ) +
+  geom_vline(xintercept = mdy("01-01-2024"), linetype = "dashed", color = "#00538F") +
+  labs(
+    x = "Date",
+    y = "Count",
+    title = "Transfer Counts by Month (2021-Present)"
+  ) +
+  theme_minimal(base_size = 25) + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+
+# 911 time series (no comparable jump)
+all_911 |>
+  count(period = floor_date(`Incident Date`, "month")) |>
+  ggplot() +
+  geom_line(aes(x = period, y = n)) +
+  scale_x_date(date_breaks = "6 month", date_labels = "%b %y") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(
+    x = "Date",
+    y = "Count",
+    title = "911 Incident Counts by Month (2021-Present)"
+  )
+```
+
+**Conclusion:** the spike is driven by changes in taking transfers and how they are logged.
+From here on, transfers are filtered out and only `all_911` is used.
+
+# 3. 911 call volume patterns (day of week, month, season, time of day)
+
+Each plot is paired with a chi-square goodness-of-fit test (null: calls are evenly spread
+across categories).
+
+## 3.1 Day of week
+
+```{r dotw-911}
+# 911 dotw bar graph
+all_911 |>
+  ggplot() +
+  geom_bar(aes(x = day_of_week), fill = "#00538F") +
+  labs(
+    x = "Day of the Week",
+    y = "Counts",
+    title = "911 Incident Counts by Day of the Week"
+  ) +
+  theme_bw() +
+  theme_minimal(base_size = 20)
+
+
+# 911 dotw chisq 
+chisq.test(table(all_911$day_of_week))
+```
+
+## 3.2 Month
+
+```{r month-911}
+# 911 month bar graph
+all_911 |>
+  ggplot() +
+  geom_bar(aes(x = factor(Month, levels = 1:12, labels = month.abb)), fill = "#00538F") +
+  labs(
+    x = "Month",
+    y = "Counts",
+    title = "911 Incident Counts by Month"
+  ) +
+  theme_bw()+
+  theme_minimal(base_size = 20)
+
+
+# 911 month chisq 
+chisq.test(table(all_911$Month))
+```
+
+## 3.3 Season
+
+```{r season-911}
+# 911 season bar graph
+all_911 |>
+  ggplot() +
+  geom_bar(aes(x = Season), fill = "#00538F") +
+  labs(
+    x = "Season",
+    y = "Counts",
+    title = "911 Incident Counts by Season"
+  ) +
+  theme_bw() +
+  theme_minimal(base_size = 20)
+
+# 911 season chisq 
+chisq.test(table(all_911$Season))
+```
+
+## 3.4 Time of day
+
+```{r time-of-day-911}
+# time of day
+# plot over time of day (hourly bins: binwidth is in seconds, 3600 = 1 hour)
+all_911 |>
+  ggplot() +
+  geom_histogram(aes(x = `Incident Actual Time`), binwidth = 3600, fill = "#00538F") +
+  scale_x_time(
+    breaks = hms(hours = seq(0, 24, by = 3)),   # tick every 3 hours
+    labels = scales::label_time(format = "%H:%M")
+  ) +
+  labs(
+    title = "Distribution of Calls by Time of Day",
+    y = "Count"
+  ) +
+  theme_bw() +
+  theme_minimal(base_size = 25)
+
+```
+
+# 4. Second-call patterns
+
+Same exploration as section 3, but restricted to incidents flagged `is_second_call == 1`.
+Bars are labeled with counts.
+
+## 4.1 Second calls over time
+
+```{r second-calls-timeseries}
+# second calls dataset
+second_calls <- all_incidents |>
+  filter(is_second_call == 1)
+
+# second calls time series
+second_calls |>
+  count(period = floor_date(`Incident Date`, "month")) |>
+  ggplot() +
+  geom_line(aes(x = period, y = n)) +
+  scale_x_date(date_breaks = "6 month", date_labels = "%b %y") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(
+    x = "Date",
+    y = "Count",
+    title = "Second Call Counts by Month (2021-Present)"
+  )
+```
+
+## 4.2 Second calls by day of week, month, and season
+
+```{r second-calls-dotw}
+# second calls dotw bar graph
+second_calls |>
+  ggplot() +
+  geom_bar(aes(x = day_of_week)) +
+  geom_text(aes(x = day_of_week, label = after_stat(count)),
+            stat = "count", vjust = -0.5) +
+  labs(
+    x = "Day of the Week",
+    y = "Counts",
+    title = "Second Call Counts by Day of the Week"
+  )
+
+# second calls dotw chisq 
+chisq.test(table(second_calls$day_of_week))
+```
+
+```{r second-calls-month}
+# second calls month bar graph
+second_calls |>
+  ggplot() +
+  geom_bar(aes(x = Month)) +
+  geom_text(aes(x = Month, label = after_stat(count)),
+            stat = "count", vjust = -0.5) +
+  labs(
+    x = "Month",
+    y = "Counts",
+    title = "Second Call Counts by Month"
+  )
+
+# second calls month chisq 
+chisq.test(table(second_calls$Month))
+```
+
+```{r second-calls-season}
+# second calls season bar graph
+second_calls |>
+  ggplot() +
+  geom_bar(aes(x = Season)) +
+  geom_text(aes(x = Season, label = after_stat(count)),
+            stat = "count", vjust = -0.5) +
+  labs(
+    x = "Season",
+    y = "Counts",
+    title = "Second Call Counts by Season"
+  )
+
+# second calls season chisq 
+chisq.test(table(second_calls$Season))
+```
+
+**Takeaway:** second-call patterns look similar to overall 911 patterns. There is a better
+chance of modeling total call volume than second calls, so volume is modeled first.
+
+# 5. Feature engineering for modeling
+
+Further exploration ideas: holiday, weekend, weather, time of day, lags.
+
+## 5.1 Define shifts and collapse to counts per day / shift
+
+```{r define-shifts}
+# create day, night, and middle day shift
+#   true_shift   : "night" = 00:00-05:59 (assigned to the PREVIOUS date, since the night shift
+#                  started the evening before) or 18:00-23:59 (same date); otherwise "day".
+#   middle_shift : "mid-night" = 21:00-08:59 (00:00-08:59 assigned to the PREVIOUS date);
+#                  otherwise "mid-day".
+# Each label is built as "<date> <shift>" and then split back into two columns.
+all_911_shifts <- all_911 |>
+  mutate(
+    true_shift = case_when(`Incident Six Hour Range Of Day 24` == "00:00:00 - 05:59:59"
+                        ~ paste(all_911$`Incident Date` - 1, "night", sep = " "),
+                      `Incident Six Hour Range Of Day 24` == "18:00:00 - 23:59:59"
+                        ~ paste(all_911$`Incident Date`, "night", sep = " "),
+                      TRUE ~ paste(all_911$`Incident Date`, "day", sep = " ")
+                      ),
+    middle_shift = case_when(`Incident Actual Time` >= as_hms("00:00:00")
+                             & `Incident Actual Time` < as_hms("09:00:00") 
+                                ~ paste(all_911$`Incident Date` - 1, "mid-night", sep = " "),
+                             `Incident Actual Time` >= as_hms("21:00:00")
+                             & `Incident Actual Time` <= as_hms("23:59:59") 
+                                ~ paste(all_911$`Incident Date`, "mid-night", sep = " "),
+                             TRUE ~ paste(all_911$`Incident Date`, "mid-day", sep = " "))
+    ) |>
+  separate_wider_delim(true_shift, delim = " ", names = c("Date", "true_shift")) |>
+  separate_wider_delim(middle_shift, delim = " ", names = c("Date2", "middle_shift")) |>
+  mutate(Date = as.Date(Date)) |>
+  select(-`Incident Date`, -Date2)
+```
+
+Three modeling datasets are built from `all_911_shifts`. Each one:
+
+- counts incidents and second calls,
+- adds a binary `Was Second Call` (any second call in that period),
+- fills in periods with no calls with zeros (`complete()`),
+- re-creates calendar features (weekday, weekend, holiday, month, season).
+
+```{r collapse-datasets}
+# collapse by day and add in missing days and variables  (one row per DAY)
+day_collapsed <- all_911_shifts |>
+  group_by(Date) |>
+  summarise(
+    `Number of Incidents` = n(),
+    `Number of Second Calls` = sum(is_second_call),
+    `Was Second Call` = case_when(sum(is_second_call) > 0 ~ 1,
+                                  TRUE ~ 0)) |>
+  ungroup() |>
+  complete(
+    Date = seq(min(Date), max(Date), by = "day"),
+    fill = list(`Number of Incidents` = 0L,
+                `Number of Second Calls` = 0L,
+                `Was Second Call` = 0L)
+  ) |>
+  mutate(
+    day_of_week = wday(Date, label = TRUE),
+    is_weekend = wday(Date) %in% c(1, 7),
+    is_holiday = isHoliday(Date),
+    Month = factor(month(Date)),
+    Season = case_when(month(Date) %in% c(12, 1, 2) ~ "Winter",
+                       month(Date) %in% c(3, 4, 5) ~ "Spring",
+                       month(Date) %in% c(6, 7, 8) ~ "Summer",
+                       month(Date) %in% c(9, 10, 11) ~ "Fall"),
+    Season = factor(Season, levels = seasons))
+
+# collapse true shifts and add in missing days and variables  (one row per DAY x day/night)
+true_shifts_collapsed <- all_911_shifts |>
+  group_by(Date, true_shift) |>
+  summarise(
+    `Number of Incidents` = n(),
+    `Number of Second Calls` = sum(is_second_call),
+    `Was Second Call` = case_when(sum(is_second_call) > 0 ~ 1,
+                                  TRUE ~ 0)) |>
+  ungroup() |>
+  complete(
+    Date = seq(min(Date), max(Date), by = "day"),
+    true_shift = c("day", "night"),
+    fill = list(`Number of Incidents` = 0L,
+                `Number of Second Calls` = 0L,
+                `Was Second Call` = 0L)
+  ) |>
+  mutate(
+    day_of_week = wday(Date, label = TRUE),
+    is_weekend = wday(Date) %in% c(1, 7),
+    is_holiday = isHoliday(Date),
+    Month = factor(month(Date)),
+    Season = case_when(month(Date) %in% c(12, 1, 2) ~ "Winter",
+                       month(Date) %in% c(3, 4, 5) ~ "Spring",
+                       month(Date) %in% c(6, 7, 8) ~ "Summer",
+                       month(Date) %in% c(9, 10, 11) ~ "Fall"),
+    Season = factor(Season, levels = seasons))
+
+
+# collapse middle shifts and add in missing days and variables  (one row per DAY x mid-day/mid-night)
+middle_shifts_collapsed <- all_911_shifts |>
+  group_by(Date, middle_shift) |>
+  summarise(
+    `Number of Incidents` = n(),
+    `Number of Second Calls` = sum(is_second_call),
+    `Was Second Call` = case_when(sum(is_second_call) > 0 ~ 1,
+                                  TRUE ~ 0)) |>
+  ungroup() |>
+  complete(
+    Date = seq(min(Date), max(Date), by = "day"),
+    middle_shift = c("mid-day", "mid-night"),
+    fill = list(`Number of Incidents` = 0L,
+                `Number of Second Calls` = 0L,
+                `Was Second Call` = 0L)
+  ) |>
+  mutate(
+    day_of_week = wday(Date, label = TRUE),
+    is_weekend = wday(Date) %in% c(1, 7),
+    is_holiday = isHoliday(Date),
+    Month = factor(month(Date)),
+    Season = case_when(month(Date) %in% c(12, 1, 2) ~ "Winter",
+                       month(Date) %in% c(3, 4, 5) ~ "Spring",
+                       month(Date) %in% c(6, 7, 8) ~ "Summer",
+                       month(Date) %in% c(9, 10, 11) ~ "Fall"),
+    Season = factor(Season, levels = seasons))
+```
+
+## 5.2 Weather
+
+```{r weather}
+# pull in weather (daily, from Open-Meteo)
+## when re-pulling data don't forget to change end date
+weather_history <- weather_history(
+  location = c(44.147642516866405, -73.085804634509),
+  start = "2021-01-01", 
+  end = "2026-11-09", 
+  daily = c("temperature_2m_mean", "rain_sum", "snowfall_sum", "precipitation_sum")
+)
+
+
+# join weather data onto every dataset by date
+true_shifts_collapsed <- true_shifts_collapsed |>
+  left_join(weather_history, join_by(Date == date))
+
+middle_shifts_collapsed <- middle_shifts_collapsed |>
+  left_join(weather_history, join_by(Date == date))
+
+day_collapsed <- day_collapsed |>
+  left_join(weather_history, join_by(Date == date))
+
+all_911 <- all_911 |>
+  left_join(weather_history, join_by(`Incident Date` == date))
+```
+
+# 6. Exploratory analysis of candidate predictors
+
+## 6.1 Average daily call count
+
+```{r mean-daily-incidents}
+mean(day_collapsed$`Number of Incidents`)
+```
+
+## 6.2 Weekend and holiday effects
+
+```{r weekend-holiday-plots}
+# weekend: share of shifts with each incident count, split by weekend vs. weekday
+true_shifts_collapsed |>
+  ggplot() +
+  geom_bar(aes(x = is_weekend, fill = factor(`Number of Incidents`)), position = "fill") +
+  facet_wrap(~true_shift)
+
+middle_shifts_collapsed |>
+  ggplot() +
+  geom_bar(aes(x = is_weekend, fill = factor(`Number of Incidents`)), position = "fill") +
+  facet_wrap(~middle_shift)
+
+# holiday: same idea, holiday vs. non-holiday
+day_collapsed |>
+  ggplot() +
+  geom_bar(aes(x = is_holiday, fill = factor(`Number of Incidents`)), position = "fill")
+
+middle_shifts_collapsed |>
+  ggplot() +
+  geom_bar(aes(x = is_holiday, fill = factor(`Number of Incidents`)), position = "fill") +
+  facet_wrap(~middle_shift)
+
+## summary stats
+middle_shifts_collapsed |>
+  group_by(is_holiday) |>
+  summarise(
+    mean(`Number of Incidents`),
+    mean(`Number of Second Calls`)
+  )
+```
+
+## 6.3 Weather effects
+
+```{r weather-plots}
+# count by temp
+all_911 |>
+  ggplot() +
+  geom_histogram(aes(x = daily_temperature_2m_mean), fill = "#00538F") +
+  labs(
+    x = "Average Temperature",
+    y = "Counts",
+    title = "All 911 Call Counts by Average Temperature"
+  ) +
+  theme_bw() +
+  theme_minimal(base_size = 25)
+
+
+# count by precipitation
+true_shifts_collapsed |>
+  ggplot() +
+  geom_bin2d(aes(x = daily_precipitation_sum, y = `Number of Incidents`)) +
+  facet_wrap(~true_shift) +
+  labs(
+    x = "Daily Preciptiation",
+    y = "Counts",
+    title = "All 911 Call Counts by Daily Preciptiation"
+  )
+
+true_shifts_collapsed |>
+  ggplot() +
+  geom_point(aes(x = daily_precipitation_sum, y = `Number of Incidents`)) +
+  facet_wrap(~true_shift) +
+  labs(
+    x = "Daily Preciptiation",
+    y = "Counts",
+    title = "All 911 Call Counts by Daily Preciptiation"
+  )
+
+middle_shifts_collapsed |>
+  ggplot() +
+  geom_bin2d(aes(x = daily_precipitation_sum, y = `Number of Incidents`)) +
+  facet_wrap(~middle_shift) +
+  labs(
+    x = "Daily Preciptiation",
+    y = "Counts",
+    title = "All 911 Call Counts by Daily Preciptiation"
+  )
+  
+# count by snow
+true_shifts_collapsed |>
+  ggplot() +
+  geom_bin2d(aes(x = daily_snowfall_sum, y = `Number of Incidents`)) +
+  facet_wrap(~true_shift) +
+  labs(
+    x = "Daily Snowfall",
+    y = "Counts",
+    title = "All 911 Call Counts by Daily Snowfall"
+  )
+  
+middle_shifts_collapsed |>
+  ggplot() +
+  geom_bin2d(aes(x = daily_snowfall_sum, y = `Number of Incidents`)) +
+  facet_wrap(~middle_shift) +
+  labs(
+    x = "Daily Snowfall",
+    y = "Counts",
+    title = "All 911 Call Counts by Daily Preciptiation"
+  )
+```
+
+## 6.4 Lagged weather
+
+Do past weather conditions predict today's call volume? Cross-correlation functions (`ccf`)
+check lags of 0-14 days between each weather variable and daily incident counts.
+
+```{r weather-ccf}
+# temp
+ccf(
+  day_collapsed$daily_temperature_2m_mean,
+  day_collapsed$`Number of Incidents`,
+  lag.max = 14,
+  na.action = na.pass,
+  main = "Cross-Correlation: Temperature vs. Daily Count"
+)
+
+# precipitation
+ccf(
+  day_collapsed$daily_precipitation_sum,
+  day_collapsed$`Number of Incidents`,
+  lag.max = 14,
+  na.action = na.pass,
+  main = "Cross-Correlation: Precipitation vs. Daily Count"
+)
+
+# rain
+ccf(
+  day_collapsed$daily_rain_sum,
+  day_collapsed$`Number of Incidents`,
+  lag.max = 14,
+  na.action = na.pass,
+  main = "Cross-Correlation: Rain vs. Daily Count"
+)
+
+# snow
+ccf(
+  day_collapsed$daily_snowfall_sum,
+  day_collapsed$`Number of Incidents`,
+  lag.max = 14,
+  na.action = na.pass,
+  main = "Cross-Correlation: Snow vs. Daily Count"
+)
+```
+
+```{r create-lag-weather}
+# create lag weather (lag of 2 chosen from the ccf plots above)
+# NOTE: these shift data by 2 ROWS. In the shift-level datasets there are two rows per date,
+# so a 2-row lag is a 1-day lag there, whereas the ccf lags above are in days.
+true_shifts_collapsed <- true_shifts_collapsed |>
+  mutate(lag_snow = lag(daily_snowfall_sum, 2),
+         lag_preciptiation = lag(daily_precipitation_sum, 2))
+
+middle_shifts_collapsed <- middle_shifts_collapsed |>
+  mutate(lag_snow = lag(daily_snowfall_sum, 2),
+         lag_preciptiation = lag(daily_precipitation_sum, 2))
+
+true_shifts_collapsed |>
+  ggplot() +
+  geom_bin2d(aes(x = lag_snow, y = `Number of Incidents`)) +
+  facet_wrap(~true_shift) +
+  labs(
+    x = "Lagged Daily Snowfall",
+    y = "Counts",
+    title = "All 911 Call Counts by Lagged Daily Snow"
+  )
+```
+
+# 7. Exploratory models
+
+Approach: fit an original model first, then deliberately try to "overfit" (tune more
+aggressively, weight busy days) to see whether the model can ever predict high-volume shifts.
+Training data begins mid-2023 or Jan 2024 to avoid the pre-2024 regime.
+
+## 7.1 Random forests for call volume
+
+```{r forest-exploratory}
+# 5-fold cross-validation, reused by the caret models in this section
+ctrl <- trainControl(
+  method = "cv",
+  number = 5,
+  allowParallel = FALSE
+)
+
+# true shift forest model (day vs. night), default ranger settings
+set.seed(1)
+true_shift_forest1 <- train(`Number of Incidents` ~ true_shift + is_weekend + is_holiday + 
+                         Month + Season + daily_temperature_2m_mean + daily_precipitation_sum +
+                         daily_snowfall_sum + lag_snow + lag_preciptiation,
+                       data = true_shifts_collapsed |> na.omit() |> filter(Date > mdy("06-01-2023")) ,
+                       method = "ranger",
+                       trControl = ctrl,
+                       importance = "permutation")
+true_shift_forest1$results
+range(true_shift_forest1$finalModel$predictions)   # are predictions stuck in a narrow band?
+mean(true_shift_forest1$finalModel$predictions)
+varImp(true_shift_forest1)
+
+# middle shift forest model (mid-day vs. mid-night), default ranger settings
+set.seed(1)
+middle_shift_forest1 <- train(`Number of Incidents` ~ middle_shift + is_weekend + is_holiday + 
+                         Month + Season + daily_temperature_2m_mean + daily_precipitation_sum +
+                         daily_snowfall_sum + lag_snow + lag_preciptiation,
+                       data = middle_shifts_collapsed |> na.omit() |> filter(Date > mdy("06-01-2023")) ,
+                       method = "ranger",
+                       trControl = ctrl,
+                       importance = "permutation")
+middle_shift_forest1$results
+range(middle_shift_forest1$finalModel$predictions)
+mean(middle_shift_forest1$finalModel$predictions)
+varImp(middle_shift_forest1)
+```
+
+## 7.2 Trying to overfit
+
+```{r forest-overfit}
+# over fit
+## adjust tree settings (larger mtry grid, smaller minimum node sizes)
+set.seed(1)
+middle_shift_forest2 <- train(`Number of Incidents` ~ middle_shift + is_weekend + is_holiday + 
+                         Month + Season + daily_temperature_2m_mean + daily_precipitation_sum +
+                         daily_snowfall_sum + lag_snow + lag_preciptiation,
+                       data = middle_shifts_collapsed |> na.omit() |> filter(Date > mdy("06-01-2023")) ,
+                       method = "ranger",
+                       trControl = ctrl,
+                       tuneGrid = expand.grid(
+                         mtry = seq(4,22, by = 2),
+                         splitrule = "variance",
+                         min.node.size = c(1, 3)
+                         ),
+                       importance = "permutation")
+middle_shift_forest2$results
+range(middle_shift_forest2$finalModel$predictions)
+mean(middle_shift_forest2$finalModel$predictions)
+varImp(middle_shift_forest2)
+```
+
+## 7.3 Gradient boosted trees (GBM)
+
+Train on 2024-2025, test on 2026.
+
+```{r gbm-volume}
+## gradient boosted tree
+middle_train_data <- middle_shifts_collapsed |>
+  na.omit() |> 
+  filter(Date > mdy("01-01-2024") & Date < mdy("01-01-2026"))
+
+middle_test_data <- middle_shifts_collapsed |> 
+  na.omit() |>
+  filter(Date > mdy("01-01-2026"))
+
+tuning_grid <- expand.grid(
+  n.trees = c(100, 500),
+  interaction.depth = c(1, 2, 3, 4, 5),
+  n.minobsinnode = c(1,2,3),
+  shrinkage = c(0.01, 0.05)
+)
+set.seed(1)
+middle_shift_gbm <- train(`Number of Incidents` ~ middle_shift + is_weekend + is_holiday + 
+                         Month + Season + daily_temperature_2m_mean + daily_precipitation_sum +
+                         daily_snowfall_sum + lag_snow + lag_preciptiation,
+                       data = middle_train_data,
+                       method = "gbm",
+                       tuneGrid = tuning_grid,
+                       trControl = ctrl,
+                       verbose = F)
+middle_shift_gbm$results
+preds1 <- predict(middle_shift_gbm, newdata = middle_test_data)
+summary(preds1)
+```
+
+## 7.4 GBM weighted toward high-volume days
+
+```{r gbm-weighted}
+## weight higher days: busiest 20% of shifts get 4x weight, and the loss is a 90th-percentile
+## (quantile) loss so the model leans toward predicting high counts
+threshold <- quantile(middle_train_data$`Number of Incidents`, 0.80, na.rm = TRUE)
+row_weights <- ifelse(middle_train_data$`Number of Incidents` >= threshold, 4, 1)
+
+middle_shift_gbm2 <- train(`Number of Incidents` ~ middle_shift + is_weekend + is_holiday + 
+                         Month + Season + daily_temperature_2m_mean + daily_precipitation_sum +
+                         daily_snowfall_sum + lag_snow + lag_preciptiation,
+                       data = middle_train_data,
+                       method = "gbm",
+                       weights = row_weights,
+                       distribution = list(name = "quantile", alpha = 0.90),
+                       tuneGrid = tuning_grid,
+                       trControl = ctrl,
+                       verbose = FALSE)
+middle_shift_gbm2$results
+preds2 <- predict(middle_shift_gbm2, newdata = middle_test_data)
+summary(preds2)
+
+# predicted vs. actual on the 2026 test set
+gbm2_preds_v_actual <- data.frame(actual = middle_test_data$`Number of Incidents`, predicted = preds2)
+
+gbm2_preds_v_actual |>
+  ggplot() +
+  geom_point(aes(x = actual, y = predicted), alpha = 0.6) +
+  labs(
+    title = "Actual vs. Predicted Counts (GBM)",
+    x = "Actual Count",
+    y = "Predicted Count"
+  )
+```
+
+## 7.5 Predicting second calls (binary classification)
+
+Since volume was hard to predict, try predicting whether a shift has a second call.
+
+```{r second-call-binary}
+# middle shift second call binary (both shifts), tuned on Kappa
+set.seed(1)
+middle_shift_binary_gbm <- train(
+  factor(`Was Second Call`) ~ middle_shift + is_weekend + is_holiday + Month + Season + 
+    daily_temperature_2m_mean + daily_precipitation_sum + daily_snowfall_sum + 
+    lag_snow + lag_preciptiation,
+  data = middle_train_data,
+  method = "gbm",
+  tuneGrid = tuning_grid,
+  trControl = ctrl,
+  verbose = F,
+  metric = "Kappa"
+)
+middle_shift_binary_gbm
+binary_preds <- predict(middle_shift_binary_gbm, newdata = middle_test_data)
+confusionMatrix(binary_preds, factor(middle_test_data$`Was Second Call`))
+
+# look at probs change threshold
+# (ctrl is REDEFINED here: classProbs + ROC summary so we can get predicted probabilities)
+ctrl <- trainControl(
+  method = "cv",
+  number = 5,
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary
+)
+
+# recode the outcome as a Yes/No factor ("Yes" first so caret treats it as the event)
+middle_train_data$`Was Second Call` <- factor(ifelse(middle_train_data$`Was Second Call` == 1, "Yes", "No"), levels = c("Yes", "No"))
+middle_test_data$`Was Second Call`  <- factor(ifelse(middle_test_data$`Was Second Call` == 1, "Yes", "No"), levels = c("Yes", "No"))
+
+middle_shift_binary_gbm2 <- train(
+  `Was Second Call` ~ middle_shift + is_weekend + is_holiday + Month + Season + 
+    daily_temperature_2m_mean + daily_precipitation_sum + daily_snowfall_sum + 
+    lag_snow + lag_preciptiation,
+  data = middle_train_data,
+  method = "gbm",
+  metric = "ROC",
+  trControl = ctrl,
+  verbose = FALSE
+)
+middle_shift_binary_gbm2
+binary_preds2 <- predict(middle_shift_binary_gbm2, newdata = middle_test_data, type = "prob")[, "Yes"]
+predsvact <- data.frame(binary_preds2, middle_test_data$`Was Second Call`)
+# lower the classification threshold to 0.15 to catch more second calls (second calls are rare)
+adj_preds <- factor(ifelse(binary_preds2 >= 0.15, "Yes", "No"), levels = c("Yes", "No"))
+confusionMatrix(adj_preds, middle_test_data$`Was Second Call`, positive = "Yes")
+```
+
+## 7.6 Mid-day shift only
+
+Restrict to the mid-day shift, which is the most relevant to the second-call question.
+
+```{r mid-day-only}
+mid_day_train <- middle_shifts_collapsed |>
+  na.omit() |> 
+  filter(Date > mdy("06-01-2023") & Date < mdy("01-01-2026") & middle_shift == "mid-day")
+
+mid_day_test <- middle_shifts_collapsed |>
+  na.omit() |> 
+  filter(Date >= mdy("01-01-2026") & middle_shift == "mid-day")
+
+
+# ctrl is REDEFINED again: 10-fold CV with class probabilities / ROC
+ctrl <- trainControl(
+  method = "cv",
+  number = 10,
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary
+)
+
+mid_day_train$`Was Second Call` <- factor(ifelse(mid_day_train$`Was Second Call` == 1, "Yes", "No"), levels = c("Yes", "No"))
+mid_day_test$`Was Second Call`  <- factor(ifelse(mid_day_test$`Was Second Call` == 1, "Yes", "No"), levels = c("Yes", "No"))
+
+mid_day_binary_gbm <- train(
+  `Was Second Call` ~ is_weekend + is_holiday + Month + Season + 
+    daily_temperature_2m_mean + daily_precipitation_sum + daily_snowfall_sum + 
+    lag_snow + lag_preciptiation,
+  data = mid_day_train,
+  method = "gbm",
+  metric = "ROC",
+  trControl = ctrl,
+  verbose = FALSE
+)
+mid_day_binary_gbm
+mid_day_binary_preds <- predict(mid_day_binary_gbm, newdata = mid_day_test, type = "prob")[, "Yes"]
+mid_day_predvact <- data.frame(mid_day_binary_preds, mid_day_test$`Was Second Call`)
+mid_adj_preds <- factor(ifelse(mid_day_binary_preds >= 0.15, "Yes", "No"), levels = c("Yes", "No"))
+confusionMatrix(mid_adj_preds, mid_day_test$`Was Second Call`, positive = "Yes")
+```
+
+Idea not yet explored: the proportion of second calls to total calls in a day.
+
+# 8. Models and figures for the presentation
+
+Simplified predictor sets (weather other than temperature dropped, `day_of_week` added),
+trained on Jan 2024 onward. These produce the figures used in the slides.
+
+## 8.1 Model 1: true-shift random forest
+
+```{r presentation-model1}
+# ctrl is REDEFINED: back to plain 5-fold CV for regression forests
+ctrl <- trainControl(
+  method = "cv",
+  number = 5,
+  allowParallel = FALSE
+)
+
+# true shift forest model
+set.seed(1)
+true_shift_forest1 <- train(`Number of Incidents` ~ true_shift + is_holiday + 
+                              day_of_week + Month + Season + daily_temperature_2m_mean,
+                       data = true_shifts_collapsed |> na.omit() |> filter(Date > mdy("01-01-2024")) ,
+                       method = "ranger",
+                       trControl = ctrl,
+                       importance = "permutation")
+true_shift_forest1$results
+range(true_shift_forest1$finalModel$predictions)
+mean(true_shift_forest1$finalModel$predictions)
+varImp(true_shift_forest1)
+
+
+# overall mean incidents per shift (baseline for comparison)
+true_shifts_collapsed |>
+  pull(`Number of Incidents`) |>
+  mean()
+
+# predicted vs actual plot (uses the forest's out-of-bag predictions)
+true_shifts_collapsed |> 
+  na.omit() |> 
+  filter(Date > mdy("01-01-2024")) |>
+  ggplot() +
+  geom_point(aes(x = `Number of Incidents`, y = true_shift_forest1$finalModel$predictions), color = "#00538F") +
+  scale_x_continuous(breaks = scales::breaks_width(1)) +
+  labs(
+    x = "Actual Number of Incidents",
+    y = "Predicted Number of Incidents",
+    title = "1st Model Predicted vs Actual Number of Incidents"
+  ) +
+  theme_bw() + 
+  theme_minimal(base_size = 25)
+
+```
+
+## 8.2 Model 2: middle-shift forest with a lagged-incidents predictor
+
+```{r presentation-model2}
+# Ryan suggests: add a lagged count of incidents as a predictor
+# NOTE: the variable is named lag7_incidents but the code lags by 14 rows (7 days at two rows per day)
+middle_shifts_collapsed <- middle_shifts_collapsed |>
+  mutate(lag7_incidents = lag(`Number of Incidents`, 14))
+
+middle_shift_forest_pres <- train(`Number of Incidents` ~ middle_shift + is_holiday + 
+                                    day_of_week + Month + Season + daily_temperature_2m_mean + 
+                                    lag7_incidents,
+                       data = middle_shifts_collapsed |> na.omit() |> filter(Date > mdy("01-01-2024")) ,
+                       method = "ranger",
+                       trControl = ctrl,
+                       importance = "permutation")
+middle_shift_forest_pres$results
+range(middle_shift_forest_pres$finalModel$predictions)
+mean(middle_shift_forest_pres$finalModel$predictions)
+varImp(middle_shift_forest_pres)
+
+middle_shifts_collapsed |> 
+  na.omit() |> 
+  filter(Date > mdy("01-01-2024")) |>
+  ggplot() +
+  geom_point(aes(x = `Number of Incidents`, y = middle_shift_forest_pres$finalModel$predictions), color = "#00538F") +
+  scale_x_continuous(breaks = scales::breaks_width(1)) +
+  labs(
+    x = "Actual Number of Incidents",
+    y = "Predicted Number of Incidents",
+    title = "2nd Model Predicted vs Actual Number of Incidents"
+  ) +
+  theme_bw() +
+  theme_minimal(base_size = 25)
+
+```
+
+## 8.3 Change of target: predict whether a second call occurs
+
+Because predicting counts was difficult, the target changes to the binary `Was Second Call`.
+Train on 2024-2025, test on 2026.
+
+```{r presentation-binary-gbm}
+# change target
+tuning_grid <- expand.grid(
+  n.trees = c(100, 500),
+  interaction.depth = c(1, 2, 3, 4, 5),
+  n.minobsinnode = c(1,2,3),
+  shrinkage = c(0.01, 0.05)
+)
+
+# Both datasets are re-created from middle_shifts_collapsed here, which now includes
+# lag7_incidents and a fresh numeric (0/1) `Was Second Call`.
+middle_train_data <- middle_shifts_collapsed |>
+  na.omit() |> 
+  filter(Date > mdy("01-01-2024") & Date < mdy("01-01-2026"))
+
+middle_test_data <- middle_shifts_collapsed |> 
+  na.omit() |>
+  filter(Date > mdy("01-01-2026"))
+
+set.seed(1)
+middle_shift_binary_gbm <- train(
+  factor(`Was Second Call`) ~ middle_shift + is_holiday + day_of_week + Month + 
+    Season + daily_temperature_2m_mean,
+  data = middle_train_data,
+  method = "gbm",
+  tuneGrid = tuning_grid,
+  trControl = ctrl,
+  verbose = F,
+  metric = "Kappa"
+)
+middle_shift_binary_gbm
+set.seed(1)
+binary_preds <- predict(middle_shift_binary_gbm, newdata = middle_test_data)
+confusionMatrix(binary_preds, factor(middle_test_data$`Was Second Call`))
+
+# change threshold
+middle_shift_binary_gbm
+set.seed(1)
+prob_preds <- predict(middle_shift_binary_gbm, newdata = middle_test_data, type = "prob")[, "1"]
+mid_day_predvact <- data.frame(prob_preds, middle_test_data$`Was Second Call`)
+mid_adj_preds <- factor(ifelse(prob_preds >= 0.5, 1, 0), levels = c(0, 1))
+confusionMatrix(mid_adj_preds,
+                factor(middle_test_data$`Was Second Call`, levels = c(0, 1)),
+                positive = "1")
+```
+
+## 8.4 Confusion matrix figure for the second-call model
+
+```{r confusion-matrix-figure}
+library(caret)
+library(ggplot2)
+library(dplyr)
+
+cm <- confusionMatrix(binary_preds, factor(middle_test_data$`Was Second Call`))
+
+# Convert the confusion matrix to a data frame; pct = share of each actual class
+# (column-normalized), which drives the tile color.
+cm_df <- as.data.frame(cm$table) |>
+  group_by(Reference) |>
+  mutate(pct = Freq / sum(Freq)) |>
+  ungroup()
+
+ggplot(cm_df, aes(x = Reference,
+                  y = factor(Prediction, levels = rev(levels(Prediction))),
+                  fill = pct)) +
+  geom_tile(color = "white", linewidth = 2) +
+  geom_text(aes(label = paste0(scales::comma(Freq)),
+                color = pct > 0.5),
+            size = 7, fontface = "bold") +
+  scale_fill_gradient(low = "#EFF3FF", high = "#00538F", limits = c(0, 1)) +
+  scale_color_manual(values = c("black", "white"), breaks = c(FALSE, TRUE)) +
+  scale_x_discrete(position = "top") +
+  coord_equal() +
+  labs(
+    title = "Second Call Prediction",
+    subtitle = paste("Accuracy:", scales::percent(cm$overall[["Accuracy"]], accuracy = 0.1)),
+    x = "Actual",
+    y = "Predicted"
+  ) +
+  theme_minimal(base_size = 20) +
+  theme(panel.grid = element_blank(), legend.position = "none")
+```
+
+## 8.5 Illustration: decision tree diagram
+
+A schematic binary tree (not fit to data) used to explain how tree models split.
+
+```{r decision-tree-illustration}
+library(ggplot2)
+
+depth <- 4
+n <- 2^depth - 1
+
+# node positions: level = depth in tree, x spread evenly within each level
+nodes <- data.frame(id = 1:n)
+nodes$level <- floor(log2(nodes$id))
+nodes$x <- (nodes$id - 2^nodes$level + 0.5) / 2^nodes$level
+nodes$y <- -nodes$level
+nodes$type <- ifelse(nodes$level < depth - 1, "split",
+                     ifelse(nodes$id %% 2 == 0, "no", "yes"))
+
+# edges connect each node to its parent (id %/% 2)
+edges <- data.frame(from = nodes$id[-1] %/% 2, to = nodes$id[-1])
+edges$x    <- nodes$x[edges$from]
+edges$y    <- nodes$y[edges$from]
+edges$xend <- nodes$x[edges$to]
+edges$yend <- nodes$y[edges$to]
+
+ggplot() +
+  geom_segment(data = edges, aes(x = x, y = y, xend = xend, yend = yend),
+               color = "grey60", linewidth = 1) +
+  geom_point(data = nodes, aes(x = x, y = y, color = type), size = 12) +
+  scale_color_manual(values = c(split = "#2B303A", yes = "#00538f", no = "#C44E52")) +
+  scale_y_continuous(expand = expansion(mult = 0.1)) +
+  theme_void() +
+  theme(legend.position = "none")
+
+
+```
+
+## 8.6 Holiday vs. non-holiday distribution of daily calls
+
+```{r holiday-distribution-figure}
+# (blues palette is defined but not used by the plot below)
+blues <- colorRampPalette(c("#DEEBF7", "#6BAED6", "#08306B"))
+
+day_collapsed |>
+  ggplot() +
+  geom_bar(aes(x = factor(is_holiday, labels = c("Non-Holiday", "Holiday")),
+               fill = factor(`Number of Incidents`)),
+           position = "fill", width = 0.65) +
+  scale_y_continuous(labels = scales::percent, expand = c(0, 0)) +
+  labs(
+    title = "Distribution of Calls Per Day",
+    x = NULL,
+    y = "Percentage of Days",
+    fill = "Incidents\nper Day"
+  ) +
+  theme_bw() +
+  theme_minimal(base_size = 20)
+
+```
+
+To do: make plot text bigger.
+
+# 9. Extra experiments
+
+## 9.1 Discrete-count model
+
+Treat the number of incidents (0-8) as a categorical outcome and predict it with a forest.
+Note this evaluates on the same data it was trained on, so accuracy is optimistic.
+
+```{r discrete-model}
+true_shifts_collapsed_discrete <- true_shifts_collapsed |>
+  mutate(cat_n_incidents = factor(`Number of Incidents`, levels = c(0,1,2,3,4,5,6,7,8)))
+
+# (this overwrites the earlier true_shift_forest1 regression model)
+true_shift_forest1 <- train(cat_n_incidents ~ true_shift + is_holiday + 
+                              day_of_week + Month + Season + daily_temperature_2m_mean,
+                       data = true_shifts_collapsed_discrete |> na.omit() |> filter(Date > mdy("01-01-2024")),
+                       method = "ranger",
+                       trControl = ctrl,
+                       importance = "permutation")
+set.seed(1)
+cat_preds <- predict(true_shift_forest1, newdata = true_shifts_collapsed_discrete |> na.omit() |> filter(Date > mdy("01-01-2024")))
+confusionMatrix(cat_preds, true_shifts_collapsed_discrete |> na.omit() |> filter(Date > mdy("01-01-2024")) |> pull(cat_n_incidents))
+
+
+cm <- confusionMatrix(cat_preds, true_shifts_collapsed_discrete |> na.omit() |> filter(Date > mdy("01-01-2024")) |> pull(cat_n_incidents))
+
+# same confusion-matrix heatmap as 8.4, now for the 0-8 incident-count classes
+# (the title still says "Second Call Prediction" from the copied code)
+cm_df <- as.data.frame(cm$table) |>
+  group_by(Reference) |>
+  mutate(pct = Freq / sum(Freq)) |>
+  ungroup()
+
+ggplot(cm_df, aes(x = Reference,
+                  y = factor(Prediction, levels = rev(levels(Prediction))),
+                  fill = pct)) +
+  geom_tile(color = "white", linewidth = 2) +
+  geom_text(aes(label = paste0(scales::comma(Freq)),
+                color = pct > 0.5),
+            size = 7, fontface = "bold") +
+  scale_fill_gradient(low = "#EFF3FF", high = "#00538F", limits = c(0, 1)) +
+  scale_color_manual(values = c("black", "white"), breaks = c(FALSE, TRUE)) +
+  scale_x_discrete(position = "top") +
+  coord_equal() +
+  labs(
+    title = "Second Call Prediction",
+    subtitle = paste("Accuracy:", scales::percent(cm$overall[["Accuracy"]], accuracy = 0.1)),
+    x = "Actual",
+    y = "Predicted"
+  ) +
+  theme_minimal(base_size = 20) +
+  theme(panel.grid = element_blank(), legend.position = "none")
+
+
+```
