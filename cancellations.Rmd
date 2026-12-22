@@ -1,0 +1,127 @@
+---
+title: "Cancelled_Events"
+author: "Sebastian Pantzer"
+date: "2026-11-05"
+output: pdf_document
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE
+)
+library(dplyr)
+library(tidyverse)
+library(lubridate)
+library(stringr)
+library(data.table)
+library(patchwork)
+
+```
+This is used to set up the data with necessary variables. Can be copied into any markdown.
+```{r}
+
+patient_data2 <- read_csv("data/SP-Data_2026-12-21_223419.csv", locale = locale(encoding = "ISO-8859-1"))
+```
+
+```{r, fig.width=14, fig.height=8}
+#patient call and transport volume is empty
+patient_data2 <- patient_data2|>
+  mutate(
+    date = mdy_hms(`Incident Date Time`),
+    `mm/yyyy` = format(date, "%m/%Y"),
+    month = my(`mm/yyyy`),
+    season = case_when(
+      month(date) %in% c(12, 1, 2) ~ (year(date) - 2021) * 4 + 1,
+      month(date) %in% c(3, 4, 5) ~ (year(date) - 2021) * 4 + 2,
+      month(date) %in% c(6, 7, 8) ~ (year(date) - 2021) * 4 + 3,
+      month(date) %in% c(9, 10, 11) ~ (year(date) - 2021) * 4 + 4
+    ),
+    season_label = case_when(
+      month(date) %in% c(12, 1, 2) ~ paste("Winter", year(date)),
+      month(date) %in% c(3, 4, 5) ~ paste("Spring", year(date)),
+      month(date) %in% c(6, 7, 8) ~ paste("Summer", year(date)),
+      month(date) %in% c(9, 10, 11) ~ paste("Fall", year(date))
+    )
+  )
+
+#Mutating call duration features
+#Dispatch -> back in service
+#dispatch -> destination
+patient_data2 <- patient_data2 |>
+  mutate(
+    total_event_duration = difftime( mdy_hms(`Incident Unit Back In Service Date Time (eTimes.13)`), mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), units = "mins"),
+    dispatch_destination = difftime( mdy_hms(`Incident Patient Arrived At Destination Date Time (eTimes.11)`), mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), units = "mins")
+  )|>
+    mutate(ready = as.numeric(lubridate::hms(`Incident Patient Arrived At Destination To Unit Back In Service In HHMMSS`),
+                            units = "mins"
+    ))
+
+patient_data2 <- patient_data2 |>
+    mutate(unsched = case_when(
+    `EMS Shift (itResponse.005)` == "No Shift (Second Call/Call-In Transfer)" ~ "Second Call",
+    `EMS Shift (itResponse.005)` == "No Shift (Second Call)"  ~ "Second Call",
+    (`Capability of Unit (eResponse.07)` == "Call Turn Over / Mutual Aid") & (`Response Type Of Service Requested With Code (eResponse.05)` != "Mutual Aid (2205009)")  ~
+      "Turned Over",
+    TRUE ~ "Scheduled"))
+
+patient_data2 <- patient_data2 |>
+  mutate(`EMS Shift (itResponse.005)` = case_when(
+    `EMS Shift (itResponse.005)` == "A" ~ "911 Day",
+    `EMS Shift (itResponse.005)` == "B" ~ "911 Night",
+    `EMS Shift (itResponse.005)` == "Transfer Shift" ~ "Transfer Shift",
+    `EMS Shift (itResponse.005)` == "911 Night" ~ "911 Night",
+    `EMS Shift (itResponse.005)` == "911 Day" ~ "911 Day",
+    `EMS Shift (itResponse.005)` == "No Shift (Second Call/Call-In Transfer)" ~ "No Shift (Second Call/Call-In Transfer)",
+    `EMS Shift (itResponse.005)` == "Event/Standby" ~ "Event/Standby",
+    `EMS Shift (itResponse.005)` == "No Shift (Second Call)" ~ "No Shift (Second Call)"
+  ))
+  
+```
+
+Let's look at all of the observations and their cancelled status
+```{r}
+#first looking at total even duration, we've seen this before
+patient_data2 |>
+  ggplot(aes(x = total_event_duration)) +
+  geom_histogram(binwidth = 10)+
+  scale_x_continuous(
+    limits = c(0, 600)
+  ) 
+#now let's look at this by unit dispostion
+
+#This is helpful because it shoes that almost all of the cancelled events are shorter than the regular events, but it doesn't explain the bimodal nature of the distribution
+patient_data2 |>
+  ggplot(aes(x = total_event_duration, fill = `Unit Disposition (3.4=itDisposition.099/3.5=eDisposition.27)`)) +
+  geom_histogram(binwidth = 10)+
+  scale_x_continuous(
+    limits = c(0, 600)
+  ) 
+
+#Let's look at 
+
+#now let's look at this by crew dispostion
+
+#This one also doesn't explain it. Also big question: why do events that are taken on by another ems crew have time data?
+patient_data2 |>
+  ggplot(aes(x = total_event_duration, fill = `Crew Disposition (3.4=itDisposition.101/3.5=eDisposition.29)`)) +
+  geom_histogram(binwidth = 5)+
+  scale_x_continuous(
+    limits = c(0, 600)
+  ) 
+
+patient_data2 |>
+  ggplot(aes(x = total_event_duration, fill = `Transport Disposition (3.4=itDisposition.102/3.5=eDisposition.30)`)) +
+  geom_histogram(binwidth = 5)+
+  scale_x_continuous(
+    limits = c(0, 600)
+  ) 
+
+#let's try to figure this out
+
+#Ok, it looks like crew disposition being assumed primary care form another EMS crew doesn't necessarily mean that it's been turned over. So a lot of the time BRS is meeting a different agency at the scene. So this would explain why a lot of them do have time data.
+
+```

@@ -26,7 +26,7 @@ library(data.table)
 
 ```{r}
 
-data <- read_csv("SP_data_alt.csv", locale = locale(encoding = "ISO-8859-1"))
+data <- read_csv("data/master_data.csv", locale = locale(encoding = "ISO-8859-1"))
 
 data <- data|>
   mutate(dow = str_extract(`Incident Date - Day Name`, "(?<=- )\\w+$"))
@@ -84,10 +84,17 @@ byMonth <- onlyTopReasons |>
   mutate(month = my(`mm/yyyy`)) |>
   ggplot(aes(
     x = month,
-    y = n,
-    color = `Dispatch Reason (eDispatch.01)`
+    y = n
   )) +
   geom_line()
+data |>
+    mutate(month = my(`mm/yyyy`)) |>
+  count(month) |>
+    ggplot(aes(
+      x = month,
+      y = n
+    )) +
+    geom_line()
 #Top Reasons by season
 bySeason <- onlyTopReasons |>
   count(`Dispatch Reason (eDispatch.01)`, season, season_label) |>
@@ -382,19 +389,9 @@ capability_over_time_fw_by_request
 #distribution of arrival at scene to desination
 data|>
   filter(!is.na(`Incident Unit Arrived On Scene To Patient Arrived At Destination In HHMMSS`))|>
-  mutate(log = log(period_to_seconds(hms(`Incident Unit Arrived On Scene To Patient Arrived At Destination In HHMMSS`))))|>
-  ggplot(aes(x = log))+
+  mutate(log_sec = log(period_to_seconds(hms(`Incident Unit Arrived On Scene To Patient Arrived At Destination In HHMMSS`))))|>
+  ggplot(aes(x = log_sec))+
   geom_histogram()
-
-data|>
-  filter(!is.na(`Incident Unit Arrived On Scene To Patient Arrived At Destination In HHMMSS`))|>
-  ggplot(aes(x = log))+
-  geom_point()
-
-data|>
-  count(dow)|>
-  ggplot(aes(x = dow, y = ))
-
 
 data|>
   filter(!is.na(`Incident Unit Arrived On Scene To Patient Arrived At Destination In HHMMSS`))|>
@@ -423,17 +420,4 @@ data|>
 
 ```
 
-```{r}
-#looking at time series of dispatch duration metrics
-dates |>
-  ggplot(aes(x = date, y = `Incident Unit Arrived On Scene To Patient Arrived At Destination In HHMMSS`))+
-  geom_point()
-
-#This sucks
-dates |>
-  ggplot(aes(x = date, y = `Incident Dispatch Notified To Unit Arrived On Scene In HHMMSS`))+
-  geom_point()
-
-
-```
 

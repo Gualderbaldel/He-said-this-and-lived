@@ -1,0 +1,10 @@
+# Never commit call data: it contains PHI
+data/
+*.csv
+*.rds
+*.parquet
+
+.Rhistory
+.RData
+.Rproj.user/
+rsconnect/

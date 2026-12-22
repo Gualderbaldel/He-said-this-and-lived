@@ -3,13 +3,4 @@
 .RData
 .Ruserdata
 .positai
-SP_data_alt.csv
-geocoding.R
-second_shift_aid.csv
-SP_data.csv
-SP_data_no_crew.csv
-narratives2.csv
-patient_observations.txt
-patient_observations_MAWS.txt
-modeling_data1.csv
-EMS-Incidents_2026-12-09_025535.csv
+data/

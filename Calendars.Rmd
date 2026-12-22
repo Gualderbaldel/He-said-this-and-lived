@@ -1,0 +1,1760 @@
+---
+title: "Calendars"
+author: "Sebastian Pantzer"
+date: "2026-11-19"
+output:
+  pdf_document:
+    latex_engine: xelatex
+classoption: landscape
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r}
+library(dplyr)
+library(tidyverse)
+library(lubridate)
+library(stringr)
+library(data.table)
+library(patchwork)
+master_data <- read_csv("data/master_data.csv", locale = locale(encoding = "ISO-8859-1"))
+
+master_data <- master_data|>
+  mutate(
+    date = mdy_hms(`Incident Date Time`),
+    `mm/yyyy` = format(date, "%m/%Y"),
+    month = my(`mm/yyyy`),
+    season = case_when(
+      month(date) %in% c(12, 1, 2) ~ (year(date) - 2021) * 4 + 1,
+      month(date) %in% c(3, 4, 5) ~ (year(date) - 2021) * 4 + 2,
+      month(date) %in% c(6, 7, 8) ~ (year(date) - 2021) * 4 + 3,
+      month(date) %in% c(9, 10, 11) ~ (year(date) - 2021) * 4 + 4
+    ),
+    season_label = case_when(
+      month(date) %in% c(12, 1, 2) ~ paste("Winter", year(date)),
+      month(date) %in% c(3, 4, 5) ~ paste("Spring", year(date)),
+      month(date) %in% c(6, 7, 8) ~ paste("Summer", year(date)),
+      month(date) %in% c(9, 10, 11) ~ paste("Fall", year(date))
+    )
+  )
+
+#Mutating call duration features
+#Dispatch -> back in service
+#dispatch -> destination
+master_data <- master_data |>
+  mutate(
+    total_event_duration = difftime( mdy_hms(`Incident Unit Back In Service Date Time (eTimes.13)`), mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), units = "mins"),
+    dispatch_destination = difftime( mdy_hms(`Incident Patient Arrived At Destination Date Time (eTimes.11)`), mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), units = "mins"),
+    to_scene = difftime( mdy_hms(`Incident Unit Arrived On Scene Date Time (eTimes.06)`), mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), units = "mins"),
+    patient_destination = difftime( mdy_hms(`Incident Patient Arrived At Destination Date Time (eTimes.11)`), mdy_hms(`Incident Unit Arrived On Scene Date Time (eTimes.06)`), units = "mins"))|>
+    mutate(ready = as.numeric(lubridate::hms(`Incident Patient Arrived At Destination To Unit Back In Service In HHMMSS`),
+                            units = "mins"
+    ))
+
+master_data <- master_data |>
+  mutate(`EMS Shift (itResponse.005)` = case_when(
+    `EMS Shift (itResponse.005)` == "A" ~ "911 Day",
+    `EMS Shift (itResponse.005)` == "B" ~ "911 Night",
+    `EMS Shift (itResponse.005)` == "Transfer Shift" ~ "Transfer Shift",
+    `EMS Shift (itResponse.005)` == "911 Night" ~ "911 Night",
+    `EMS Shift (itResponse.005)` == "911 Day" ~ "911 Day",
+    `EMS Shift (itResponse.005)` == "No Shift (Second Call/Call-In Transfer)" ~ "No Shift (Second Call/Call-In Transfer)",
+    `EMS Shift (itResponse.005)` == "Event/Standby" ~ "Event/Standby",
+    `EMS Shift (itResponse.005)` == "No Shift (Second Call)" ~ "No Shift (Second Call)"
+  ))
+
+master_data <- master_data |>
+  mutate(mutual_aid = case_when(`Incident City Name (eScene.17)` == NA_character_ ~ NA_character_,
+                                (!(`Incident City Name (eScene.17)` %in% c("Monkton Boro",
+                                                                           "Monkton", "New Haven",
+                                                                           "Starksboro",
+                                                                           "Lincoln", "Bristol"))
+                                 & (`Dispatch Reason (eDispatch.01)` != 
+                                      "Transfer / Interfacility / Palliative Care")
+  ) ~ "YES",
+  TRUE ~ "NO"))
+
+master_data <- master_data|>
+  arrange(date)|>
+  mutate(duration_before = lag(total_event_duration),
+         event_before = lag(dispatch_destination),
+         unit_ready_before = lag(ready), 
+         time_between_last_call = difftime(lubridate::mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), 
+           lubridate::mdy_hms(lag(`Incident Unit Back In Service Date Time (eTimes.13)`)), units = "mins"))
+
+master_data <- master_data |>
+  mutate(date_day = format(date, "%m/%d/%Y"))|>
+  group_by(date_day)|>
+  arrange(date)|>
+  mutate(num_earlier_calls = row_number() - 1,
+         num_calls_day = n())|>
+  ungroup()
+
+master_data <- master_data |>
+  mutate(shift = case_when(
+    is.na(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`) ~ NA_character_,
+    (hour(mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`)) < 12) & (`EMS Shift (itResponse.005)`) == "911 Night" ~ "night2",
+    (hour(mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`)) >= 12) & (`EMS Shift (itResponse.005)`) == "911 Night"~ "night1",
+         TRUE ~ "DAY")) |>
+  mutate(shiftday = case_when(`EMS Shift (itResponse.005)` == "911 Night" ~ if_else(shift == "night2", paste(as_date(date) - days(1), "night"), paste(as_date(date), "night")),
+                              TRUE ~ paste(as_date(date), "day")))|>
+  select(-shift)
+
+master_data <- master_data |>
+  mutate(
+      `Disposition Destination Full Address` = `Disposition Destination Full Address` |>
+      str_to_upper() |>
+      str_replace_all("[[:punct:]]", " ") |>
+      str_squish()
+  )
+
+master_no_transfer <- master_data |>
+   filter(
+    !coalesce(
+      `Dispatch Reason (eDispatch.01)` ==
+        "Transfer / Interfacility / Palliative Care" |
+      `Type of Call (eResponse.05)` %in% c(
+        "Other Routine Medical Transport",
+        "Interfacility Transport Hospital to Hospital",
+        "Medical Transport",
+        "Interfacility Transport",
+        "Interfacility Transport (Routine)",
+        "Hospital to Non-Hospital Facility Transfer"
+      ) |
+      `EMS Shift (itResponse.005)` == "Transfer Shift",
+      FALSE
+    )
+  )|>
+  group_by(date_day)|>
+  arrange(date)|>
+  mutate(num_earlier_calls_no_transfer = row_number() - 1,
+         num_calls_day_no_transfer = n())|>
+  ungroup()|>
+  arrange(date)|>
+  mutate(duration_before_no_transfer = lag(total_event_duration),
+         event_before_no_transfer = lag(dispatch_destination),
+         unit_ready_before_no_transfer = lag(ready), 
+         time_between_last_call_no_transfer = difftime(lubridate::mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), 
+           lubridate::mdy_hms(lag(`Incident Unit Back In Service Date Time (eTimes.13)`)), units = "mins"))
+
+master_no_transfer <- master_no_transfer |>
+  arrange(date)|>
+  mutate(same_unit_as_last_no_transfer = 
+           case_when(is.na(`Responding Unit Call Sign (eResponse.14)`) |
+                       is.na(lag(`Responding Unit Call Sign (eResponse.14)`)) ~ NA_character_ ,
+                     `Responding Unit Call Sign (eResponse.14)` == 
+                       lag(`Responding Unit Call Sign (eResponse.14)`) ~ "YES" ,
+                     TRUE ~ "NO"
+                     )
+         )
+master_no_transfer <- master_no_transfer|>
+  mutate(mutual_aid = case_when(`Incident City Name (eScene.17)` == NA_character_ ~ NA_character_,
+                                (!(`Incident City Name (eScene.17)` %in% c("Monkton Boro",
+                                                                           "Monkton", "New Haven",
+                                                                           "Starksboro",
+                                                                           "Lincoln", "Bristol"))
+                                 & (`Dispatch Reason (eDispatch.01)` != 
+                                      "Transfer / Interfacility / Palliative Care")
+  ) ~ "YES",
+  TRUE ~ "NO"))
+
+master__transfer <- master_data |>
+   filter(
+    coalesce(
+      `Dispatch Reason (eDispatch.01)` ==
+        "Transfer / Interfacility / Palliative Care" |
+      `Type of Call (eResponse.05)` %in% c(
+        "Other Routine Medical Transport",
+        "Interfacility Transport Hospital to Hospital",
+        "Medical Transport",
+        "Interfacility Transport",
+        "Interfacility Transport (Routine)",
+        "Hospital to Non-Hospital Facility Transfer"
+      ) |
+      `EMS Shift (itResponse.005)` == "Transfer Shift",
+      FALSE
+    )
+  )|>
+  group_by(date_day)|>
+  arrange(date)|>
+  mutate(num_earlier_calls_no_transfer = row_number() - 1,
+         num_calls_day_no_transfer = n())|>
+  ungroup()|>
+  arrange(date)|>
+  mutate(duration_before_no_transfer = lag(total_event_duration),
+         event_before_no_transfer = lag(dispatch_destination),
+         unit_ready_before_no_transfer = lag(ready), 
+         time_between_last_call_no_transfer = difftime(lubridate::mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), 
+           lubridate::mdy_hms(lag(`Incident Unit Back In Service Date Time (eTimes.13)`)), units = "mins"))
+
+```
+
+```{r calendar volume}
+library(lubridate)
+calendar2021 <- master_data |>
+  filter(lubridate::year(date) == 2021)|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Calls 2021",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 13)
+)
+
+calendar2022 <- master_data |>
+  filter(lubridate::year(date) == 2022)|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Calls 2022",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 13)
+)
+
+calendar2023 <- master_data |>
+  filter(lubridate::year(date) == 2023)|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Calls 2023",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 13)
+)
+
+calendar2024 <- master_data |>
+  filter(lubridate::year(date) == 2024)|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Calls 2024",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 13)
+)
+
+calendar2025 <- master_data |>
+  filter(lubridate::year(date) == 2025)|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Calls 2025",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 13)
+)
+
+calendar2026 <- master_data |>
+  filter(lubridate::year(date) == 2026)|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Calls 2026",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+  scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 13)
+)
+
+calendarNT2026 <- master_no_transfer |>
+  filter(lubridate::year(date) == 2026)|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Calls 2026",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+  scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 13)
+)
+
+calendarT2026 <- master__transfer |>
+  filter(lubridate::year(date) == 2026)|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Calls 2026",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+  scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 13)
+)
+
+master_data |>
+  filter(lubridate::year(date) == 2021)|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2022)|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2023)|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2024)|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2025)|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2026)|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+```
+
+```{r cancel}
+calendarCancel2021 <- master_data |>
+  filter(lubridate::year(date) == 2021)|>
+  filter(classification == "CANCELLED")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Cancells 2021",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 4)
+)
+
+calendarCancel2022 <- master_data |>
+  filter(lubridate::year(date) == 2022)|>
+  filter(classification == "CANCELLED")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Cancels 2022",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 4)
+)
+
+calendarCancel2023 <- master_data |>
+  filter(lubridate::year(date) == 2023)|>
+  filter(classification == "CANCELLED")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Cancels 2023",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 4)
+)
+
+calendarCancel2024 <- master_data |>
+  filter(lubridate::year(date) == 2024)|>
+  filter(classification == "CANCELLED")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Cancels 2024",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 4)
+)
+
+calendarCancel2025 <- master_data |>
+  filter(lubridate::year(date) == 2025)|>
+  filter(classification == "CANCELLED")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Cancels 2025",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 4)
+)
+
+calendarCancel2026 <- master_data |>
+  filter(lubridate::year(date) == 2026)|>
+  filter(classification == "CANCELLED")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Cancels 2026",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 4)
+)
+
+master_data |>
+  filter(lubridate::year(date) == 2021)|>
+  filter(classification == "CANCELLED")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2022)|>
+  filter(classification == "CANCELLED")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2023)|>
+  filter(classification == "CANCELLED")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2024)|>
+  filter(classification == "CANCELLED")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2025)|>
+  filter(classification == "CANCELLED")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2026)|>
+  filter(classification == "CANCELLED")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+```
+
+```{r turn over}
+calendarTurnover2021 <- master_data |>
+  filter(lubridate::year(date) == 2021)|>
+  filter(classification == "TURNED OVER")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Turn Overs 2021",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 4)
+)
+
+calendarTurnover2022 <- master_data |>
+  filter(lubridate::year(date) == 2022)|>
+  filter(classification == "TURNED OVER")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS TURNED OVER 2022",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 4)
+)
+
+calendarTurnover2023 <- master_data |>
+  filter(lubridate::year(date) == 2023)|>
+  filter(classification == "TURNED OVER")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS TURNED OVER 2023",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 4)
+)
+
+calendarTurnover2024 <- master_data |>
+  filter(lubridate::year(date) == 2024)|>
+  filter(classification == "TURNED OVER")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS TURNED OVER 2024",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 4)
+)
+
+calendarTurnover2025 <- master_data |>
+  filter(lubridate::year(date) == 2025)|>
+  filter(classification == "TURNED OVER")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS TURNED OVER 2025",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 4)
+)
+
+calendarTurnover2026 <- master_data |>
+  filter(lubridate::year(date) == 2026)|>
+  filter(classification == "TURNED OVER")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS TURNED OVER 2026",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 4)
+)
+
+master_data |>
+  filter(lubridate::year(date) == 2021)|>
+  filter(classification == "TURNED OVER")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2022)|>
+  filter(classification == "TURNED OVER")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2023)|>
+  filter(classification == "TURNED OVER")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2024)|>
+  filter(classification == "TURNED OVER")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2025)|>
+  filter(classification == "TURNED OVER")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2026)|>
+  filter(classification == "TURNED OVER")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+```
+
+```{r mutual aid}
+calendarMA2021 <- master_data |>
+  filter(lubridate::year(date) == 2021)|>
+  filter(mutual_aid == "YES")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS MUTUAL AID 2021",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 6)
+)
+
+calendarMA2022 <- master_data |>
+  filter(lubridate::year(date) == 2022)|>
+  filter(mutual_aid == "YES")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS MUTUAL AID 2022",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 6)
+)
+
+calendarMA2023 <- master_data |>
+  filter(lubridate::year(date) == 2023)|>
+  filter(mutual_aid == "YES")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS MUTUAL AID 2023",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 6)
+)
+
+calendarMA2024 <- master_data |>
+  filter(lubridate::year(date) == 2024)|>
+  filter(mutual_aid == "YES")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS MUTUAL AID 2024",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 6)
+)
+
+calendarMA2025 <- master_data |>
+  filter(lubridate::year(date) == 2025)|>
+  filter(mutual_aid == "YES")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS MUTUAL AID 2025",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 6)
+)
+
+calendarMA2026 <- master_data |>
+  filter(lubridate::year(date) == 2026)|>
+  filter(mutual_aid == "YES")|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS MUTUAL AID 2026",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 6)
+)
+
+master_data |>
+  filter(lubridate::year(date) == 2021)|>
+  filter(mutual_aid == "YES")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2022)|>
+  filter(mutual_aid == "YES")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2023)|>
+  filter(mutual_aid == "YES")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2024)|>
+  filter(mutual_aid == "YES")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2025)|>
+  filter(mutual_aid == "YES")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2026)|>
+  filter(mutual_aid == "YES")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+
+```
+
+```{r overlaps}
+calendar_overlaps_2023 <- master_no_transfer |>
+  filter(lubridate::year(date) == 2023)|>
+  filter(same_unit_as_last_no_transfer == "NO")|>
+  filter(time_between_last_call_no_transfer <= 10)|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS OVERLAPS 2023",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 5)
+)
+
+calendar_overlaps_2024 <- master_no_transfer |>
+  filter(lubridate::year(date) == 2024)|>
+  filter(same_unit_as_last_no_transfer == "NO")|>
+  filter(time_between_last_call_no_transfer <= 10)|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS OVERLAPS 2024",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 5)
+)
+
+calendar_overlaps_2025 <- master_no_transfer |>
+  filter(lubridate::year(date) == 2025)|>
+  filter(same_unit_as_last_no_transfer == "NO")|>
+  filter(time_between_last_call_no_transfer <= 10)|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS OVERLAPS 2025",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 5)
+)
+
+calendar_overlaps_2026 <- master_no_transfer |>
+  filter(lubridate::year(date) == 2026)|>
+  filter(same_unit_as_last_no_transfer == "NO")|>
+  filter(time_between_last_call_no_transfer <= 10)|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS OVERLAPS 2026",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 5)
+)
+
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  filter(same_unit_as_last_no_transfer == "NO") |>
+  filter(time_between_last_call_no_transfer <= 10) |>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+```
+
+
+```{r second shift}
+calendar_secondshift_2026 <- master_data |>
+  filter(lubridate::year(date) == 2026)|>
+  filter(`EMS Shift (itResponse.005)` %in% c("No Shift (Second Call)", "No Shift (Second Call/Call-In Transfer)"))|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  mutate(
+    weekday = lubridate::wday(date, week_start = 1),
+    week = ceiling((lubridate::day(date) +
+                 lubridate::wday(lubridate::floor_date(date, "month"),
+                                 week_start = 1) - 1) / 7),
+    month = lubridate::month(date, label = TRUE)
+  )|>
+  ggplot(aes(x = weekday, y = week, fill = n)) +
+  geom_tile(color = "white") +
+  facet_wrap(~month) +
+  scale_x_continuous(breaks = 1:7,
+                     labels = c("M", "T", "W", "Th", "F", "Sa", "Su")) +
+  scale_y_reverse(breaks = 1:6) +
+  labs(
+    title = "Daily EMS Second Shift 2026",
+    x = NULL,
+    y = "Week",
+    fill = "Calls"
+  )+
+    scale_fill_gradient(
+  low = "white",
+  high = "red",
+  limits = c(0, 6)
+)
+
+master_data |>
+  filter(lubridate::year(date) == 2026)|>
+  filter(`EMS Shift (itResponse.005)` %in% c("No Shift (Second Call)", "No Shift (Second Call/Call-In Transfer)"))|>
+  count(date = as_date(date)) |>
+  tidyr::complete(
+  date = seq(min(date), max(date), by = "day"),
+  fill = list(n = 0)
+  ) |>
+  view()
+
+```
+
+```{r plots, fig.width=14, fig.height=8}
+library(patchwork)
+
+(calendar2021 | calendarMA2021) / (calendarCancel2021 | calendarTurnover2021)
+(calendar2022 | calendarMA2022) / (calendarCancel2022 | calendarTurnover2022)
+(calendar2023 | calendarMA2023) / (calendarCancel2023 | calendarTurnover2023)
+(calendar2024 | calendarMA2024) / (calendarCancel2024 | calendarTurnover2024)
+(calendar2025 | calendarMA2025) / (calendarCancel2025 | calendarTurnover2025)
+(calendar2026 | calendarMA2026) / (calendarCancel2026 | calendarTurnover2026)
+
+calendar2026 / calendarNT2026 / calendarT2026
+
+calendar_overlaps_2023
+calendar_overlaps_2024
+calendar_overlaps_2025
+calendar_overlaps_2026
+
+calendar_overlaps_2026 / calendar_secondshift_2026
+
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026)|>
+  filter(same_unit_as_last_no_transfer == "NO")|>
+  filter(time_between_last_call_no_transfer <= 10)|>
+  view()
+
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026)|>
+  filter(time_between_last_call_no_transfer <= 10)|>
+  view()
+
+
+master_data |>
+  filter(lubridate::year(date) == 2026)|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026)|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master__transfer |>
+  filter(lubridate::year(date) == 2026)|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+master_data |>
+  filter(lubridate::year(date) == 2026)|>
+  filter(classification == "CANCELLED")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+
+master_data |>
+  filter(lubridate::year(date) == 2026)|>
+  filter(classification == "TURNED OVER")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+
+
+master_data |>
+  filter(lubridate::year(date) == 2026)|>
+  filter(mutual_aid == "YES")|>
+  count(date = as_date(date)) |>
+    tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    fill = list(n = 0)
+  ) |>
+  summary()
+```
+
+```{r day of week plots}
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  mutate(weekday = lubridate::wday(date, week_start = 1),
+         month = lubridate::month(date, label = TRUE)) |>
+  count(weekday) |>
+  ggplot(aes(x = weekday, y = n))+
+  geom_col()+
+  scale_x_continuous(
+    breaks = 1:7,
+    labels = c("M", "T", "W", "Th", "F", "Sa", "S")
+  ) +
+  labs(
+    x = "Day of Week",
+    y = "Number of Calls",
+    title = "EMS Calls by Day of Week(2026)"
+  )
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  mutate(weekday = lubridate::wday(date, week_start = 1),
+         month = lubridate::month(date, label = TRUE)) |>
+  count(weekday, month) |>
+  ggplot(aes(x = weekday, y = n))+
+  geom_col()+
+  facet_wrap(~month)+
+  scale_x_continuous(
+    breaks = 1:7,
+    labels = c("M", "T", "W", "Th", "F", "Sa", "S")
+  ) +
+  labs(
+    x = "Day of Week",
+    y = "Number of Calls",
+    title = "EMS Calls by Day of Week and Month (2026)"
+  )
+
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  filter(classification == "CANCELLED")|>
+  mutate(weekday = lubridate::wday(date, week_start = 1),
+         month = lubridate::month(date, label = TRUE)) |>
+  count(weekday) |>
+  ggplot(aes(x = weekday, y = n))+
+  geom_col()+
+  scale_x_continuous(
+    breaks = 1:7,
+    labels = c("M", "T", "W", "Th", "F", "Sa", "S")
+  ) +
+  labs(
+    x = "Day of Week",
+    y = "Number of Calls",
+    title = "EMS Cancellations by Day of Week(2026)"
+  )
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  filter(classification == "CANCELLED")|>
+  mutate(weekday = lubridate::wday(date, week_start = 1),
+         month = lubridate::month(date, label = TRUE)) |>
+  count(weekday, month) |>
+  ggplot(aes(x = weekday, y = n))+
+  geom_col()+
+  facet_wrap(~month)+
+  scale_x_continuous(
+    breaks = 1:7,
+    labels = c("M", "T", "W", "Th", "F", "Sa", "S")
+  ) +
+  labs(
+    x = "Day of Week",
+    y = "Number of Calls",
+    title = "EMS Cancellations by Day of Week and Month (2026)"
+  )
+
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  filter(classification == "TURNED OVER")|>
+  mutate(weekday = lubridate::wday(date, week_start = 1),
+         month = lubridate::month(date, label = TRUE)) |>
+  count(weekday) |>
+  ggplot(aes(x = weekday, y = n))+
+  geom_col()+
+  scale_x_continuous(
+    breaks = 1:7,
+    labels = c("M", "T", "W", "Th", "F", "Sa", "S")
+  ) +
+  labs(
+    x = "Day of Week",
+    y = "Number of Calls",
+    title = "EMS Turnovers by Day of Week(2026)"
+  )
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  filter(classification == "TURNED OVER")|>
+  mutate(weekday = lubridate::wday(date, week_start = 1),
+         month = lubridate::month(date, label = TRUE)) |>
+  count(weekday, month) |>
+  ggplot(aes(x = weekday, y = n))+
+  geom_col()+
+  facet_wrap(~month)+
+  scale_x_continuous(
+    breaks = 1:7,
+    labels = c("M", "T", "W", "Th", "F", "Sa", "S")
+  ) +
+  labs(
+    x = "Day of Week",
+    y = "Number of Calls",
+    title = "EMS Turnovers by Day of Week and Month (2026)"
+  )
+
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  filter(mutual_aid == "YES")|>
+  mutate(weekday = lubridate::wday(date, week_start = 1),
+         month = lubridate::month(date, label = TRUE)) |>
+  count(weekday) |>
+  ggplot(aes(x = weekday, y = n))+
+  geom_col()+
+  scale_x_continuous(
+    breaks = 1:7,
+    labels = c("M", "T", "W", "Th", "F", "Sa", "S")
+  ) +
+  labs(
+    x = "Day of Week",
+    y = "Number of Calls",
+    title = "EMS Mutual Aid Calls by Day of Week(2026)"
+  )
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  filter(mutual_aid == "YES")|>
+  mutate(weekday = lubridate::wday(date, week_start = 1),
+         month = lubridate::month(date, label = TRUE)) |>
+  count(weekday, month) |>
+  ggplot(aes(x = weekday, y = n))+
+  geom_col()+
+  facet_wrap(~month)+
+  scale_x_continuous(
+    breaks = 1:7,
+    labels = c("M", "T", "W", "Th", "F", "Sa", "S")
+  ) +
+  labs(
+    x = "Day of Week",
+    y = "Number of Calls",
+    title = "EMS Mutual Aid Calls by Day of Week and Month (2026)"
+  )
+
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  filter(same_unit_as_last_no_transfer == "NO")|>
+  filter(time_between_last_call_no_transfer <= 10)|>
+  mutate(weekday = lubridate::wday(date, week_start = 1),
+         month = lubridate::month(date, label = TRUE)) |>
+  count(weekday) |>
+  ggplot(aes(x = weekday, y = n))+
+  geom_col()+
+  scale_x_continuous(
+    breaks = 1:7,
+    labels = c("M", "T", "W", "Th", "F", "Sa", "S")
+  ) +
+  labs(
+    x = "Day of Week",
+    y = "Number of Calls",
+    title = "EMS overlapping calls by Day of Week(2026)"
+  )
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  filter(same_unit_as_last_no_transfer == "NO")|>
+  filter(time_between_last_call_no_transfer <= 10)|>
+  mutate(weekday = lubridate::wday(date, week_start = 1),
+         month = lubridate::month(date, label = TRUE)) |>
+  count(weekday, month) |>
+  ggplot(aes(x = weekday, y = n))+
+  geom_col()+
+  facet_wrap(~month)+
+  scale_x_continuous(
+    breaks = 1:7,
+    labels = c("M", "T", "W", "Th", "F", "Sa", "S")
+  ) +
+  labs(
+    x = "Day of Week",
+    y = "Number of Calls",
+    title = "EMS Overlapping Calls by Day of Week and Month (2026)"
+  )
+```
+
+
+

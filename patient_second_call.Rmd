@@ -27,10 +27,7 @@ library(patchwork)
 
 ```{r}
 
-patient_data2 <- read_csv("narratives.csv", locale = locale(encoding = "ISO-8859-1"))
-
-patient_data2 <- patient_data2 |>
-  select(-(37:39))
+patient_data2 <- read_csv("data/SP-Data_2026-12-21_223419.csv", locale = locale(encoding = "ISO-8859-1"))
 ```
 
 ```{r, fig.width=14, fig.height=8}
@@ -483,30 +480,6 @@ num_calls_before <- patient_data2 |>
   ungroup()
 
 num_calls_before |>
-  filter(unsched != "Scheduled")|>
-  filter(num_earlier_calls == 0 & num_calls_day == 0)|>
-  view()
-
-num_calls_before |>
-  group_by(date_day) |>
-  filter(sum(unsched != "Scheduled", na.rm = TRUE) > 1) |>
-  View()
-
-num_calls_before |>
-  group_by(date_day) |>
-  filter(sum(unsched != "Scheduled", na.rm = TRUE) > 0) |>
-  View()
-
-num_calls_before |>
   ggplot(aes(x = num_earlier_calls, fill = unsched))+
   geom_bar(position = "fill")
-```
-
-```{r decision tree, fig.width=14, fig.height=8}
-#Let's try to do a decision tree
-library(rpart)
-library(rpart.plot)
-tree_1 <- rpart(`Incident City Name (eScene.17)` ~ `Scene GPS Latitude Encoded (eScene.11)` + `Scene GPS Longitude Encoded (eScene.11)`, data = before_unscheduled)
-
-rpart.plot(tree_1)
 ```

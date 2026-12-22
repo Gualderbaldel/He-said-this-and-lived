@@ -3,6 +3,8 @@ title: "data_setup"
 author: "Sebastian Pantzer"
 date: "2026-10-26"
 output: html_document
+editor_options: 
+  chunk_output_type: console
 ---
 
 ```{r setup, include=FALSE}
@@ -63,15 +65,46 @@ master_data <- read_csv("master_data.csv", locale = locale(encoding = "ISO-8859-
 #[50] "Disposition Destination City Name (eDisposition.04)"                           
 #[51] "Initial Patient Acuity (eSituation.13)"                                        
 #[52] "Final Patient Acuity (eDisposition.19)" 
+#[40] "Responding Unit Call Sign (eResponse.14)"                                      
+#[41] "Service Use - Response Number (eResponse.04)"  
 
 new_data <- read_csv("new_data.csv", locale = locale(encoding = "ISO-8859-1"))
+
+data <- read_csv("SP-Data_2026-12-21_223419.csv", locale = locale(encoding = "ISO-8859-1"))
 
 ```
 
 ```{r, fig.width=14, fig.height=8}
+first_non_na <- function(x) {
+  x <- x[!is.na(x)]
+  if (length(x) == 0) NA else x[1]
+}
+
+new_data_clean <- new_data |>
+  group_by(
+    `Dispatch Assigned Incident Number (eResponse.03)`,
+    `Patient EMS Patient ID (ePatient.01)`
+  ) |>
+  mutate(
+    `Incident ID (itRecord.001)` =
+      first_non_na(`Incident ID (itRecord.001)`),
+    `Incident Date` =
+      first_non_na(`Incident Date`),
+    `Incident Actual Time` = 
+      first_non_na(`Incident Actual Time`)
+  ) |>
+  ungroup() |>
+  distinct(
+    `Dispatch Assigned Incident Number (eResponse.03)`,
+    `Patient EMS Patient ID (ePatient.01)`,
+    .keep_all = TRUE
+  )
+
+new_data_clean
+
 master_data <- master_data |>
   bind_rows(
-    new_data |>
+    new_data_clean |>
       anti_join(master_data, by = c("Dispatch Assigned Incident Number (eResponse.03)", "Patient EMS Patient ID (ePatient.01)"))
   )
 
@@ -101,8 +134,9 @@ master_data <- master_data|>
 master_data <- master_data |>
   mutate(
     total_event_duration = difftime( mdy_hms(`Incident Unit Back In Service Date Time (eTimes.13)`), mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), units = "mins"),
-    dispatch_destination = difftime( mdy_hms(`Incident Patient Arrived At Destination Date Time (eTimes.11)`), mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), units = "mins")
-  )|>
+    dispatch_destination = difftime( mdy_hms(`Incident Patient Arrived At Destination Date Time (eTimes.11)`), mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), units = "mins"),
+    to_scene = difftime( mdy_hms(`Incident Unit Arrived On Scene Date Time (eTimes.06)`), mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), units = "mins"),
+    patient_destination = difftime( mdy_hms(`Incident Patient Arrived At Destination Date Time (eTimes.11)`), mdy_hms(`Incident Unit Arrived On Scene Date Time (eTimes.06)`), units = "mins"))|>
     mutate(ready = as.numeric(lubridate::hms(`Incident Patient Arrived At Destination To Unit Back In Service In HHMMSS`),
                             units = "mins"
     ))
@@ -163,6 +197,86 @@ master_data <- master_data |>
       str_replace_all("[[:punct:]]", " ") |>
       str_squish()
   )
+
+master_no_transfer <- master_data |>
+   filter(
+    !coalesce(
+      `Dispatch Reason (eDispatch.01)` ==
+        "Transfer / Interfacility / Palliative Care" |
+      `Type of Call (eResponse.05)` %in% c(
+        "Other Routine Medical Transport",
+        "Interfacility Transport Hospital to Hospital",
+        "Medical Transport",
+        "Interfacility Transport",
+        "Interfacility Transport (Routine)",
+        "Hospital to Non-Hospital Facility Transfer"
+      ) |
+      `EMS Shift (itResponse.005)` == "Transfer Shift",
+      FALSE
+    )
+  )|>
+  group_by(date_day)|>
+  arrange(date)|>
+  mutate(num_earlier_calls_no_transfer = row_number() - 1,
+         num_calls_day_no_transfer = n())|>
+  ungroup()|>
+  arrange(date)|>
+  mutate(duration_before_no_transfer = lag(total_event_duration),
+         event_before_no_transfer = lag(dispatch_destination),
+         unit_ready_before_no_transfer = lag(ready), 
+         time_between_last_call_no_transfer = difftime(lubridate::mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), 
+           lubridate::mdy_hms(lag(`Incident Unit Back In Service Date Time (eTimes.13)`)), units = "mins"))
+
+master_no_transfer <- master_no_transfer |>
+  arrange(date)|>
+  mutate(same_unit_as_last_no_transfer = 
+           case_when(is.na(`Responding Unit Call Sign (eResponse.14)`) |
+                       is.na(lag(`Responding Unit Call Sign (eResponse.14)`)) ~ NA_character_ ,
+                     `Responding Unit Call Sign (eResponse.14)` == 
+                       lag(`Responding Unit Call Sign (eResponse.14)`) ~ "YES" ,
+                     TRUE ~ "NO"
+                     )
+         )
+master_no_transfer <- master_no_transfer|>
+  mutate(mutual_aid = case_when(`Incident City Name (eScene.17)` == NA_character_ ~ NA_character_,
+                                (!(`Incident City Name (eScene.17)` %in% c("Monkton Boro",
+                                                                           "Monkton", "New Haven",
+                                                                           "Starksboro",
+                                                                           "Lincoln", "Bristol"))
+                                 & (`Dispatch Reason (eDispatch.01)` != 
+                                      "Transfer / Interfacility / Palliative Care")
+  ) ~ "YES",
+  TRUE ~ "NO"))
+
+master__transfer <- master_data |>
+   filter(
+    coalesce(
+      `Dispatch Reason (eDispatch.01)` ==
+        "Transfer / Interfacility / Palliative Care" |
+      `Type of Call (eResponse.05)` %in% c(
+        "Other Routine Medical Transport",
+        "Interfacility Transport Hospital to Hospital",
+        "Medical Transport",
+        "Interfacility Transport",
+        "Interfacility Transport (Routine)",
+        "Hospital to Non-Hospital Facility Transfer"
+      ) |
+      `EMS Shift (itResponse.005)` == "Transfer Shift",
+      FALSE
+    )
+  )|>
+  group_by(date_day)|>
+  arrange(date)|>
+  mutate(num_earlier_calls_no_transfer = row_number() - 1,
+         num_calls_day_no_transfer = n())|>
+  ungroup()|>
+  arrange(date)|>
+  mutate(duration_before_no_transfer = lag(total_event_duration),
+         event_before_no_transfer = lag(dispatch_destination),
+         unit_ready_before_no_transfer = lag(ready), 
+         time_between_last_call_no_transfer = difftime(lubridate::mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), 
+           lubridate::mdy_hms(lag(`Incident Unit Back In Service Date Time (eTimes.13)`)), units = "mins"))
+
 ```
 
 ```{r}
@@ -299,5 +413,191 @@ master_data <- master_data |>
 ```
 
 ```{r}
-write.csv(master_data, "master_data.csv", row.names = FALSE)
+write.csv(master_data, "master_data_.csv", row.names = FALSE)
 ```
+
+```{r}
+#FOR JOINING NEW COLUMNS
+new_data |>
+  group_by(
+    `Dispatch Assigned Incident Number (eResponse.03)`,
+    `Patient EMS Patient ID (ePatient.01)`
+  ) |>
+  filter(n() > 1)|>
+  view()
+
+new_data_clean <- new_data |>
+  group_by(
+    `Dispatch Assigned Incident Number (eResponse.03)`,
+    `Patient EMS Patient ID (ePatient.01)`
+  ) |>
+  summarise(
+    `Responding Unit Call Sign (eResponse.14)` =
+      first_non_na(na.omit(`Responding Unit Call Sign (eResponse.14)`)),
+    `Service Use - Response Number (eResponse.04)` =
+      first_non_na(na.omit(`Service Use - Response Number (eResponse.04)`)),
+    .groups = "drop"
+  )
+
+master_data2 <- master_data |>
+  left_join(
+    new_data_clean|>
+      select(`Dispatch Assigned Incident Number (eResponse.03)`,
+             `Patient EMS Patient ID (ePatient.01)`,
+             `Incident ID (itRecord.001)`,
+             `Incident Date`,
+             `Incident Actual Time`),
+    by = c(
+      "Dispatch Assigned Incident Number (eResponse.03)",
+      "Patient EMS Patient ID (ePatient.01)"
+    )
+  )
+
+master_data2 |>
+  group_by(
+    `Dispatch Assigned Incident Number (eResponse.03)`,
+    `Patient EMS Patient ID (ePatient.01)`
+  ) |>
+  filter(n() > 1)|>
+  view()
+
+master_data2 |>
+  count(
+    `Dispatch Assigned Incident Number (eResponse.03)`,
+    `Patient EMS Patient ID (ePatient.01)`
+  ) |>
+  filter(n > 1)|>
+  view()
+
+
+master_data |>
+  group_by(date_day = as.Date(date)) |>
+  summarise(calls = n()) |>
+  arrange(desc(calls)) |>
+  slice_max(order_by = calls, n = 1, with_ties = TRUE) |>
+  ggplot(aes(
+    x = reorder(as.factor(date_day), calls),
+    y = calls
+  )) +
+  geom_col(fill = "darkgoldenrod") +
+  geom_text(
+    aes(label = calls),
+    hjust = -0.3,
+    size = 5
+  ) +
+  coord_flip() +
+  labs(
+    title = "Busiest EMS Day",
+    x = "Date",
+    y = "Number of Calls"
+  ) +
+  theme_minimal()
+
+    avg_calls <- master_data |>
+      group_by(date_day) |>
+      summarise(calls = n()) |>
+      summarise(average = mean(calls)) |>
+      pull(average)
+    
+    value_box(
+      title = "Average Daily Calls",
+      value = round(avg_calls, 2),
+      showcase = bsicons::bs_icon("bar-chart")
+    )
+    
+    master_data |>
+      group_by(date) |>
+      summarise(calls = n()) |>
+      view()
+    
+    master_data |>
+        filter(date >= max(master_data$date, na.rm = TRUE) - lubridate::days(6))|>
+      view()
+    
+    master_data |>
+      group_by(
+        destination = `Disposition Destination Full Address`,
+        reason = `EMS Shift (itResponse.005)`
+      ) |>
+      summarise(
+        calls = n(),
+        .groups = "drop"
+      ) |>
+      group_by(destination) |>
+      mutate(
+        total_calls = sum(calls)
+      ) |>
+      ungroup() |>
+      slice_max(
+        order_by = total_calls,
+        n = 10,
+        with_ties = FALSE
+      ) |>
+      ggplot(
+        aes(
+          x = reorder(destination, total_calls),
+          y = calls,
+          fill = reason
+        )
+      ) +
+      geom_col() +
+      coord_flip() +
+      labs(
+        title = "Top 10 Destinations by Call Volume",
+        x = "Destination",
+        y = "Number of Calls",
+        fill = "Dispatch Reason"
+      ) +
+      theme_minimal()
+    
+    top_destinations <- master_data |>
+  group_by(destination = `Disposition Destination City Name (eDisposition.04)`) |>
+  summarise(
+    total_calls = n(),
+    .groups = "drop"
+  ) |>
+  filter(!is.na(destination)) |>
+  slice_max(
+    order_by = total_calls,
+    n = 10,
+    with_ties = FALSE
+  ) |>
+  pull(destination)
+
+
+master_data |>
+  filter(
+    `Disposition Destination City Name (eDisposition.04)` %in% top_destinations
+  ) |>
+  group_by(
+    destination = `Disposition Destination City Name (eDisposition.04)`,
+    reason = `EMS Shift (itResponse.005)`
+  ) |>
+  summarise(
+    calls = n(),
+    .groups = "drop"
+  ) |>
+  ggplot(
+    aes(
+      x = reorder(destination, calls),
+      y = calls,
+      fill = reason
+    )
+  ) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Top 10 Destinations by Call Volume",
+    x = "Destination",
+    y = "Number of Calls",
+    fill = "Dispatch Reason"
+  ) +
+  theme_minimal()
+
+master_data |>
+      group_by(date_day) |>
+      summarise(calls = n()) |>
+      summarise(average = mean(calls)) |>
+      pull(average)
+```
+

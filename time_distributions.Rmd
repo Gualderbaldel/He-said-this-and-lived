@@ -27,72 +27,92 @@ library(patchwork)
 
 ```{r}
 
-patient_data2 <- read_csv("SP_data_patients.csv", locale = locale(encoding = "ISO-8859-1"))
-```
-
-```{r}
-#patient call and transport volume is empty
-patient_data2 <- patient_data2|>
-  mutate(
-    date = mdy_hms(`Incident Date Time`),
-    `mm/yyyy` = format(date, "%m/%Y"),
-    month = my(`mm/yyyy`),
-    season = case_when(
-      month(date) %in% c(12, 1, 2) ~ (year(date) - 2021) * 4 + 1,
-      month(date) %in% c(3, 4, 5) ~ (year(date) - 2021) * 4 + 2,
-      month(date) %in% c(6, 7, 8) ~ (year(date) - 2021) * 4 + 3,
-      month(date) %in% c(9, 10, 11) ~ (year(date) - 2021) * 4 + 4
-    ),
-    season_label = case_when(
-      month(date) %in% c(12, 1, 2) ~ paste("Winter", year(date)),
-      month(date) %in% c(3, 4, 5) ~ paste("Spring", year(date)),
-      month(date) %in% c(6, 7, 8) ~ paste("Summer", year(date)),
-      month(date) %in% c(9, 10, 11) ~ paste("Fall", year(date))
-    )
-  )
-
-#Mutating call duration features
-#Dispatch -> back in service
-#dispatch -> destination
-patient_data2 <- patient_data2 |>
-  mutate(
-    total_event_duration = difftime( mdy_hms(`Incident Unit Back In Service Date Time (eTimes.13)`), mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), units = "mins"),
-    dispatch_destination = difftime( mdy_hms(`Incident Patient Arrived At Destination Date Time (eTimes.11)`), mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), units = "mins")
-  )
-
-patient_data2 <- patient_data2 |>
-    mutate(unsched = case_when(
-    `EMS Shift (itResponse.005)` == "No Shift (Second Call/Call-In Transfer)" ~ "Second Call",
-    `EMS Shift (itResponse.005)` == "No Shift (Second Call)"  ~ "Second Call",
-    (`Capability of Unit (eResponse.07)` == "Call Turn Over / Mutual Aid") & (`Response Type Of Service Requested With Code (eResponse.05)` != "Mutual Aid (2205009)")  ~
-      "Turned Over",
-    TRUE ~ "Scheduled"))
-
-patient_data2 <- patient_data2 |>
-  mutate(`EMS Shift (itResponse.005)` = case_when(
-    `EMS Shift (itResponse.005)` == "A" ~ "911 Day",
-    `EMS Shift (itResponse.005)` == "B" ~ "911 Night",
-    `EMS Shift (itResponse.005)` == "Transfer Shift" ~ "Transfer Shift",
-    `EMS Shift (itResponse.005)` == "911 Night" ~ "911 Night",
-    `EMS Shift (itResponse.005)` == "911 Day" ~ "911 Day",
-    `EMS Shift (itResponse.005)` == "No Shift (Second Call/Call-In Transfer)" ~ "No Shift (Second Call/Call-In Transfer)",
-    `EMS Shift (itResponse.005)` == "Event/Standby" ~ "Event/Standby",
-    `EMS Shift (itResponse.005)` == "No Shift (Second Call)" ~ "No Shift (Second Call)"
-  ))
-
-top_ten_reasons <- patient_data2 |>
-  count(`Dispatch Reason (eDispatch.01)`, sort = TRUE)|>
-  slice_head(n = 10)|>
-  pull(`Dispatch Reason (eDispatch.01)`)
-
-patient_data2 <- patient_data2 |>
-  mutate(top_ten_reasons = if_else(`Dispatch Reason (eDispatch.01)` %in% top_ten_reasons, `Dispatch Reason (eDispatch.01)`, NA
-  ))
+master_data <- read_csv("data/master_data.csv", locale = locale(encoding = "ISO-8859-1"))
 ```
 
 ```{r total_time, fig.width=14, fig.height=8}
+master_no_transfer <- master_data |>
+   filter(
+    !coalesce(
+      `Dispatch Reason (eDispatch.01)` ==
+        "Transfer / Interfacility / Palliative Care" |
+      `Type of Call (eResponse.05)` %in% c(
+        "Other Routine Medical Transport",
+        "Interfacility Transport Hospital to Hospital",
+        "Medical Transport",
+        "Interfacility Transport",
+        "Interfacility Transport (Routine)",
+        "Hospital to Non-Hospital Facility Transfer"
+      ) |
+      `EMS Shift (itResponse.005)` == "Transfer Shift",
+      FALSE
+    )
+  )|>
+  group_by(date_day)|>
+  arrange(date)|>
+  mutate(num_earlier_calls_no_transfer = row_number() - 1,
+         num_calls_day_no_transfer = n())|>
+  ungroup()|>
+  arrange(date)|>
+  mutate(duration_before_no_transfer = lag(total_event_duration),
+         event_before_no_transfer = lag(dispatch_destination),
+         unit_ready_before_no_transfer = lag(ready), 
+         time_between_last_call_no_transfer = difftime(lubridate::mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), 
+           lubridate::mdy_hms(lag(`Incident Unit Back In Service Date Time (eTimes.13)`)), units = "mins"))
+
+master_no_transfer <- master_no_transfer |>
+  arrange(date)|>
+  mutate(same_unit_as_last_no_transfer = 
+           case_when(is.na(`Responding Unit Call Sign (eResponse.14)`) |
+                       is.na(lag(`Responding Unit Call Sign (eResponse.14)`)) ~ NA_character_ ,
+                     `Responding Unit Call Sign (eResponse.14)` == 
+                       lag(`Responding Unit Call Sign (eResponse.14)`) ~ "YES" ,
+                     TRUE ~ "NO"
+                     )
+         )
+master_no_transfer <- master_no_transfer|>
+  mutate(mutual_aid = case_when(`Incident City Name (eScene.17)` == NA_character_ ~ NA_character_,
+                                (!(`Incident City Name (eScene.17)` %in% c("Monkton Boro",
+                                                                           "Monkton", "New Haven",
+                                                                           "Starksboro",
+                                                                           "Lincoln", "Bristol"))
+                                 & (`Dispatch Reason (eDispatch.01)` != 
+                                      "Transfer / Interfacility / Palliative Care")
+  ) ~ "YES",
+  TRUE ~ "NO"))
+
+master__transfer <- master_data |>
+   filter(
+    coalesce(
+      `Dispatch Reason (eDispatch.01)` ==
+        "Transfer / Interfacility / Palliative Care" |
+      `Type of Call (eResponse.05)` %in% c(
+        "Other Routine Medical Transport",
+        "Interfacility Transport Hospital to Hospital",
+        "Medical Transport",
+        "Interfacility Transport",
+        "Interfacility Transport (Routine)",
+        "Hospital to Non-Hospital Facility Transfer"
+      ) |
+      `EMS Shift (itResponse.005)` == "Transfer Shift",
+      FALSE
+    )
+  )|>
+  group_by(date_day)|>
+  arrange(date)|>
+  mutate(num_earlier_calls_no_transfer = row_number() - 1,
+         num_calls_day_no_transfer = n())|>
+  ungroup()|>
+  arrange(date)|>
+  mutate(duration_before_no_transfer = lag(total_event_duration),
+         event_before_no_transfer = lag(dispatch_destination),
+         unit_ready_before_no_transfer = lag(ready), 
+         time_between_last_call_no_transfer = difftime(lubridate::mdy_hms(`Incident Unit Notified By Dispatch Date Time (eTimes.03)`), 
+           lubridate::mdy_hms(lag(`Incident Unit Back In Service Date Time (eTimes.13)`)), units = "mins"))
+
+
 #Plotting total time distribution
-total_before_25 <- patient_data2|>
+total_before_25 <- master_data|>
   filter(date < mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -103,7 +123,7 @@ total_before_25 <- patient_data2|>
   ) +
   labs(title = "Distribution of Entire Event Duration, before 01/01/25")
   
-just_event_before_25 <- patient_data2|>
+just_event_before_25 <- master_data|>
   filter(date < mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -114,7 +134,7 @@ just_event_before_25 <- patient_data2|>
   )+
   labs(title = "Distribution of Duration of Dispatched to Patient Arrives at Destination, before 01/01/25")
 
-just_unit_ready_before_25 <- patient_data2|>
+just_unit_ready_before_25 <- master_data|>
   filter(date < mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -132,7 +152,7 @@ just_unit_ready_before_25 <- patient_data2|>
 
 
 #after 2024
-total <- patient_data2|>
+total <- master_data|>
   filter(date >= mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -143,7 +163,7 @@ total <- patient_data2|>
   ) +
   labs(title = "Distribution of Entire Event Duration, since 01/01/25")
 
-just_event <- patient_data2|>
+just_event <- master_data|>
   filter(date >= mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -154,7 +174,7 @@ just_event <- patient_data2|>
   )+
   labs(title = "Distribution of Duration of Dispatched to Patient Arrives at Destination, since 01/01/25")
 
-just_unit_ready <- patient_data2|>
+just_unit_ready <- master_data|>
   filter(date >= mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -175,7 +195,7 @@ total_before_25 / just_event_before_25 /just_unit_ready_before_25
 
 ```{r total_time_by_shift, fig.width=14, fig.height=8}
 #Plotting total time distribution
-total_before_25_dest <- patient_data2|>
+total_before_25_dest <- master_data|>
   filter(date < mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -186,7 +206,7 @@ total_before_25_dest <- patient_data2|>
   ) +
   labs(title = "Distribution of Entire Event Duration, before 01/01/25")
   
-just_event_before_25_dest <- patient_data2|>
+just_event_before_25_dest <- master_data|>
   filter(date < mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -197,7 +217,7 @@ just_event_before_25_dest <- patient_data2|>
   )+
   labs(title = "Distribution of Duration of Dispatched to Patient Arrives at Destination, before 01/01/25")
 
-just_unit_ready_before_25_dest <- patient_data2|>
+just_unit_ready_before_25_dest <- master_data|>
   filter(date < mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -215,7 +235,7 @@ just_unit_ready_before_25_dest <- patient_data2|>
 
 
 #after 2024
-total_dest <- patient_data2|>
+total_dest <- master_data|>
   filter(date >= mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -226,7 +246,7 @@ total_dest <- patient_data2|>
   ) +
   labs(title = "Distribution of Entire Event Duration, since 01/01/25")
   
-just_event_dest <- patient_data2|>
+just_event_dest <- master_data|>
   filter(date >= mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -237,7 +257,7 @@ just_event_dest <- patient_data2|>
   )+
   labs(title = "Distribution of Duration of Dispatched to Patient Arrives at Destination, since 01/01/25")
 
-just_unit_ready_dest <- patient_data2|>
+just_unit_ready_dest <- master_data|>
   filter(date >= mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -258,7 +278,7 @@ total_before_25_dest / just_event_before_25_dest /just_unit_ready_before_25_dest
 
 ```{r total_time_by_, fig.width=14, fig.height=8}
 #Plotting total time distribution
-total_before_25_shift <- patient_data2|>
+total_before_25_shift <- master_data|>
   filter(date < mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -269,7 +289,7 @@ total_before_25_shift <- patient_data2|>
   ) +
   labs(title = "Distribution of Entire Event Duration, before 01/01/25")
   
-just_event_before_25_shift <- patient_data2|>
+just_event_before_25_shift <- master_data|>
   filter(date < mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -280,7 +300,7 @@ just_event_before_25_shift <- patient_data2|>
   )+
   labs(title = "Distribution of Duration of Dispatched to Patient Arrives at Destination, before 01/01/25")
 
-just_unit_ready_before_25_shift <- patient_data2|>
+just_unit_ready_before_25_shift <- master_data|>
   filter(date < mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -295,10 +315,8 @@ just_unit_ready_before_25_shift <- patient_data2|>
   labs(title = "Distribution of Duration of Patient Arrives at Destination to Unit Ready Again, before 01/01/25")
 
 
-
-
 #after 2024
-total_shift <- patient_data2|>
+total_shift <- master_data|>
   filter(date >= mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -309,7 +327,7 @@ total_shift <- patient_data2|>
   ) +
   labs(title = "Distribution of Entire Event Duration, since 01/01/25")
   
-just_event_shift <- patient_data2|>
+just_event_shift <- master_data|>
   filter(date >= mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -320,7 +338,7 @@ just_event_shift <- patient_data2|>
   )+
   labs(title = "Distribution of Duration of Dispatched to Patient Arrives at Destination, since 01/01/25")
 
-just_unit_ready_shift <- patient_data2|>
+just_unit_ready_shift <- master_data|>
   filter(date >= mdy_hms("01/01/2025 00:00:00"))|>
   filter(total_event_duration < 750)|>
   filter(total_event_duration > 0, dispatch_destination > 0)|>
@@ -339,69 +357,30 @@ total_before_25_shift / just_event_before_25_shift /just_unit_ready_before_25_sh
 #This looks pretty damning... the bimodal distribution seems to be explained solely by the unit getting ready again... What makes a unit take a short time to get ready vs a medium time? Seems like all of the long ready times are transfers (not surprising)
 ```
 OK, we need to find out what kinds of events make the unit ready again time more than 35 minutes and what kinds of events make the unit ready again in less than 35 minutes. Because it looks like there's two strong modes here, and they're not split on type of injury, shift, or location type...
-```{r what are the two modes setup, fig.width=14, fig.height=8}
-patient_data2 <- patient_data2 |>
-  mutate(ready_in_over_35 = if_else(ready >= 35,
-                                    "Yes", "No"
-  ))
-```
 
-```{r what are the two modes, fig.width=14, fig.height=8}
-library(tigris)
-
-counties <- counties()
-
-addison_county <- counties |> filter(STATEFP == 50, 
-                                     NAMELSAD == "Addison County")
-
-patient_data2|>
-  filter(`Scene GPS Longitude Encoded (eScene.11)` < 0)|>
-  ggplot()+
-  geom_sf(data = addison_county) +
-  geom_point(aes(x = `Scene GPS Longitude Encoded (eScene.11)`,
-                 y = `Scene GPS Latitude Encoded (eScene.11)`,
-                 color = ready_in_over_35))+
-  scale_color_manual(
-    values = c(
-      "Yes" = "red",
-      "No" = "blue"
-    )
-  )
-```
-Ok that gave us nothing really.
-
-```{r}
-before_unscheduled <- patient_data2|>
-  mutate(ready = as.numeric(lubridate::hms(`Incident Patient Arrived At Destination To Unit Back In Service In HHMMSS`),
-      units = "mins"
-    ))|>
-  arrange(date)|>
-  mutate(duration_before = lag(total_event_duration),
-         event_before = lag(dispatch_destination),
-         unit_ready_before = lag(ready))
-
-before_unscheduled |>
+```{r, fig.width=14, fig.height=8}
+master_data |>
   ggplot(aes(x = unit_ready_before, fill = unsched))+
   geom_density(alpha = .5)+
   scale_x_continuous(
     limits = c(0, 400)
   )
 
-before_unscheduled |>
+master_data |>
   ggplot(aes(x = unit_ready_before, fill = unsched))+
   geom_histogram(alpha = .5)+
   scale_x_continuous(
     limits = c(0, 400)
   )
 
-before_unscheduled |>
+master_data |>
   filter(is.na(unit_ready_before))|>
   ggplot(aes(x = "all calls", fill = unsched))+
   geom_bar()+
   coord_polar(theta = "y")+
   labs(title = "What types of calls are after the calls that have NA unit reset duration")
 
-before_unscheduled |>
+master_data |>
   filter(!is.na(unit_ready_before))|>
   ggplot(aes(x = "all calls", fill = unsched))+
   geom_bar()+
@@ -412,3 +391,660 @@ before_unscheduled |>
 
 ```
 That also gave us nothing. It looks like how long it took the unit to reset from the call BEFORE a call has nothing to do with whether that call is scheduled (able to be picked up by a scheduled squad), picked up by an unscheduled call, or turned over to another agency.
+```{r, fig.width=14, fig.height=8}
+#let's look at season
+master_data |>
+  ggplot(aes(x = total_event_duration, fill = season_label))+
+  geom_histogram(binwidth = 5) +
+  scale_x_continuous(
+    limits = c(0, 600)
+  ) 
+
+#Let's look at initial and final acuity
+master_data |>
+  ggplot(aes(x = total_event_duration, fill = `Initial Patient Acuity (eSituation.13)`))+
+  geom_density() +
+  scale_x_continuous(
+    limits = c(0, 600)
+  ) +
+  facet_wrap(~`Initial Patient Acuity (eSituation.13)`)
+
+#Mutual aid adj
+master_data |>
+  ggplot(aes(x = total_event_duration, fill = `Final Patient Acuity (eDisposition.19)`))+
+  geom_histogram(binwidth = 10) +
+  scale_x_continuous(
+    limits = c(0, 600)
+  ) 
+
+
+```
+
+
+```{r, fig.width=14, fig.height=8}
+master_data |>
+  ggplot(aes(x = total_event_duration, fill = classification))+
+  geom_histogram(binwidth = 5) +
+  scale_x_continuous(
+    limits = c(0, 600)
+  ) 
+```
+
+
+```{r, fig.width=14, fig.height=8}
+
+
+top_locs <- master_data |>
+  count(`Incident Location Type (eScene.09)`, sort= TRUE)|>
+  slice_head(n = 20)
+
+top_locs_data <- master_data |>
+  semi_join(top_locs, by = "Incident Location Type (eScene.09)")
+
+locationstype_plot <- top_locs_data |>
+  ggplot(aes(x = ready, fill = `Incident Location Type (eScene.09)`)) +
+  geom_histogram(binwidth = 10) +
+  scale_x_continuous(
+    limits = c(0, 600)
+  ) 
+
+locationstype_plotfw <- top_locs_data |>
+  ggplot(aes(x = ready, fill = `Incident Location Type (eScene.09)`)) +
+  geom_density(alpha = 0.7) +
+  scale_x_continuous(
+    limits = c(0, 600)
+  ) +
+  facet_wrap(~ `Incident Location Type (eScene.09)`)
+
+top_towns <- master_data |>
+  count(`Disposition Destination City Name (eDisposition.04)`, sort= TRUE)|>
+  slice_head(n = 20)
+
+top_towns_data <- master_data |>
+  semi_join(top_towns, by = "Disposition Destination City Name (eDisposition.04)")
+
+towns_plotfw <- top_towns_data |>
+  ggplot(aes(x = ready, fill = `Disposition Destination City Name (eDisposition.04)`))+
+  geom_histogram(binwidth = 5) +
+  scale_x_continuous(
+    limits = c(0, 600)
+  )+
+  facet_wrap(~`Incident City Name (eScene.17)`)
+
+top_destinations <- master_data |>
+  count(`Disposition Destination Full Address`, sort= TRUE)|>
+  slice_head(n = 20)
+
+top_dest_data <- master_data |>
+  semi_join(top_destinations, by = "Disposition Destination Full Address")
+
+top_dest_data |>
+  distinct(`Disposition Destination Full Address`)
+
+dest_plotfw <- top_dest_data |>
+  ggplot(aes(x = ready, fill = `Disposition Destination Full Address`)) +
+  geom_histogram(binwidth = 10) +
+  scale_x_continuous(
+    limits = c(0, 600)
+  ) +
+  facet_wrap(~`Disposition Destination Full Address`)
+
+dest_plot <- top_dest_data |>
+  ggplot(aes(x = ready, fill = `Disposition Destination Full Address`)) +
+  geom_histogram(binwidth = 10) +
+  scale_x_continuous(
+    limits = c(0, 600)
+  )
+
+facility_plot <- master_data |>
+  ggplot(aes(x = ready, fill = `Disposition Destination Type Of Facility`)) +
+  geom_histogram(binwidth = 10) +
+  scale_x_continuous(
+    limits = c(0, 600)
+  ) +
+  facet_wrap(~`Disposition Destination Type Of Facility`)
+
+master_data |>
+  filter(`Incident Location Type (eScene.09)` == "Private Residence / Home") |>
+  ggplot(aes(x = ready, fill = classification)) +
+  geom_histogram(binwidth = 10) +
+  scale_x_continuous(
+    limits = c(0, 600)
+  )
+
+```
+
+```{r, fig.width=14, fig.height=8}
+
+
+master_data |>
+  ggplot(aes(x = dispatch_destination, fill = ready_under_35))+
+  geom_histogram(binwidth = 5) +
+  scale_x_continuous(
+    limits = c(0, 600)
+  )
+
+master_data |>
+  ggplot(aes(x = dispatch_destination, fill = ready_under_35))+
+  geom_density(alpha = 0.7) +
+  scale_x_continuous(
+    limits = c(0, 600)
+  )
+
+locationstype_plot
+
+locationstype_plotfw
+
+dest_plot
+
+dest_plotfw
+
+towns_plotfw
+
+facility_plot
+
+```
+
+```{r, fig.width=14, fig.height=8}
+top_dest_data |>
+  arrange(date)|>
+  mutate(dest_before = lag(`Disposition Destination Full Address`))|>
+  ggplot(aes(x = unit_ready_before, fill = classification))+
+  geom_histogram(binwidth = 5) +
+  scale_x_continuous(
+    limits = c(0, 600)
+  )+
+  facet_wrap(~dest_before)
+
+
+top_dest_data |>
+  arrange(date)|>
+  mutate(overlap = case_when(
+    is.na(time_between_last_call) ~ NA_character_,
+    time_between_last_call <= 0 ~ "YES",
+    TRUE ~ "NO"),
+    dest_before = lag(`Disposition Destination Full Address`))|>
+  ggplot(aes(x = unit_ready_before, fill = overlap))+
+  geom_histogram(binwidth = 5) +
+  scale_x_continuous(
+    limits = c(0, 600)
+  )+
+  facet_wrap(~dest_before)
+
+top_dest_data |>
+  arrange(date)|>
+  mutate(overlap = case_when(
+    is.na(time_between_last_call) ~ NA_character_,
+    time_between_last_call <= 0 ~ "YES",
+    TRUE ~ "NO"),
+    dest_before = lag(`Disposition Destination Full Address`))|>
+  ggplot(aes(x = dest_before, fill = overlap))+
+  geom_bar(position = "fill")+
+  theme(
+  axis.text.x = element_text(
+    angle = 45,
+    hjust = 1))
+
+top_dest_data |>
+  arrange(date)|>
+  mutate(overlap = case_when(
+    is.na(time_between_last_call) ~ NA_character_,
+    time_between_last_call <= 0 ~ "YES",
+    TRUE ~ "NO"),
+    dest_before = lag(`Disposition Destination Full Address`))|>
+  ggplot(aes(x = dest_before, fill = overlap))+
+  geom_bar()+
+  theme(
+  axis.text.x = element_text(
+    angle = 45,
+    hjust = 1))
+
+top_dest_data |>
+  arrange(date)|>
+  mutate(overlap = case_when(
+    is.na(time_between_last_call) ~ NA_character_,
+    time_between_last_call <= 0 ~ "YES",
+    TRUE ~ "NO"),
+    dest_before = lag(`Disposition Destination Full Address`))|>
+  filter(dest_before %in% c("115 PORTER DR MIDDLEBURY VT 05753",
+                                                       "111 COLCHESTER AVE BURLINGTON VT 05401"))|>
+  ggplot(aes(x = dest_before, fill = overlap))+
+  geom_bar(position = "fill")+
+  theme(
+  axis.text.x = element_text(
+    angle = 45,
+    hjust = 1))
+
+top_dest_data |>
+  arrange(date)|>
+  mutate(overlap = case_when(
+    is.na(time_between_last_call) ~ NA_character_,
+    time_between_last_call <= 0 ~ "YES",
+    TRUE ~ "NO"),
+    dest_before = lag(`Disposition Destination Full Address`))|>
+  filter(dest_before %in% c("115 PORTER DR MIDDLEBURY VT 05753",
+                                                       "111 COLCHESTER AVE BURLINGTON VT 05401"))|>
+  ggplot(aes(x = dest_before, fill = overlap))+
+  geom_bar()+
+  theme(
+  axis.text.x = element_text(
+    angle = 45,
+    hjust = 1))
+```
+
+```{r calls before turnover, fig.width=14, fig.height=8}
+master_no_transfer <- master_no_transfer |>
+  arrange(date)|>
+  mutate(isBeforeTurnover = case_when(
+    is.na(lead(classification)) ~ NA_character_,
+    (lead(classification) == "TURNED OVER") & 
+      lead(time_between_last_call_no_transfer) <= 10 ~ "YES",
+    TRUE ~ "NO"
+  )) 
+
+master_no_transfer |>
+  filter(isBeforeTurnover == "YES") |>
+  view()
+
+master_no_transfer <- master_no_transfer |>
+  arrange(date) |>
+  mutate(isBeforeOverlap = case_when(
+    is.na(lead(same_unit_as_last_no_transfer)) | is.na(lead(time_between_last_call_no_transfer)) ~ NA_character_,
+    lead(same_unit_as_last_no_transfer) == "NO" & 
+      lead(time_between_last_call_no_transfer) <= 0 ~ "YES",
+    TRUE ~ "NO"
+  ))
+
+master_no_transfer <- master_no_transfer |>
+  arrange(date) |>
+  mutate(isBeforeOverlapOrTurnover = case_when(
+    is.na(isBeforeOverlap) | is.na(isBeforeTurnover) ~ NA_character_,
+    isBeforeTurnover == "YES" ~ "TURNOVER",
+    isBeforeOverlap == "YES" ~ "OVERLAP", 
+    TRUE ~ "NO"
+  ))
+
+master_no_transfer |>
+  filter(
+         isBeforeTurnover == "YES") |>
+  ggplot(aes(x = total_event_duration, fill = isBeforeOverlap)) +
+  geom_histogram(binwidth = 5, position = "stack")+
+  scale_x_continuous(
+    limits = c(0, 300)
+  )
+
+master_no_transfer |>
+  filter(isBeforeTurnover == "YES")|>
+  ggplot(aes(x = "Calls before turnover", fill = classification))+
+  geom_bar()+
+  coord_polar(theta = "y")
+
+master_no_transfer |>
+  filter(classification == "TURNED OVER")|>
+  ggplot(aes(x = "Calls before turnover", fill = isBeforeTurnover))+
+  geom_bar()+
+  coord_polar(theta = "y")
+
+top_reasons_NT_OVERLAP <- master_no_transfer |>
+  filter(isBeforeOverlap == "YES") |>
+  count(`Dispatch Reason (eDispatch.01)`, sort = TRUE)|>
+  slice_head(n = 10)|>
+  pull(`Dispatch Reason (eDispatch.01)`)
+
+top_reasons_NT_NOT_OVERLAP <- master_no_transfer |>
+  filter(isBeforeOverlap != "YES") |>
+  count(`Dispatch Reason (eDispatch.01)`, sort = TRUE)|>
+  slice_head(n = 10)|>
+  pull(`Dispatch Reason (eDispatch.01)`)
+
+master_no_transfer |>
+  filter(isBeforeOverlap == "YES") |>
+  mutate(top_ten = if_else(`Dispatch Reason (eDispatch.01)` %in% top_reasons_NT_OVERLAP, `Dispatch Reason (eDispatch.01)`, NA
+  )) |>
+  count(top_ten) |>
+  mutate(
+    percentage = n / sum(n),
+    label = paste0(
+      top_ten,
+      "\n", scales::percent(percentage)
+    )
+  ) |>
+  ggplot(aes(x = 1, y = n,
+             fill = top_ten)) +
+  geom_col(color = "black") +
+  coord_polar(theta = "y") +
+  scale_fill_viridis_d(option = "cividis") +
+  theme_void() +
+  labs(fill = "Dispatch Reason")
+
+library(ggrepel)
+library(ggpubr)
+
+master_no_transfer|>
+  filter(isBeforeOverlap == "YES") |>
+  mutate(reasons = if_else(`Dispatch Reason (eDispatch.01)` %in% top_reasons_NT_OVERLAP, `Dispatch Reason (eDispatch.01)`, "NA"
+  )) |>
+  count(reasons) |>
+  mutate(percentage = scales::percent(n / sum(n)),
+         label_text = paste0(reasons, "\n", percentage))|>
+  ggpie(
+    x = "n",
+    label = "label_text",
+    fill = "reasons",
+    lab.pos = "in",
+    lab.font = c(3, "black", "bold")
+  ) +
+  labs(
+    title = "Dispatch Reasons Associated with Overlapping Calls",
+    fill = "reasons"
+  ) +
+  theme_void()
+
+master_no_transfer|>
+  filter(isBeforeOverlap == "NO") |>
+  mutate(reasons = if_else(`Dispatch Reason (eDispatch.01)` %in% top_reasons_NT_NOT_OVERLAP, `Dispatch Reason (eDispatch.01)`, "NA"
+  )) |>
+  count(reasons) |>
+  mutate(percentage = scales::percent(n / sum(n)),
+         label_text = paste0(reasons, "\n", percentage))|>
+  ggpie(
+    x = "n",
+    label = "label_text",
+    fill = "reasons",
+    lab.pos = "in",
+    lab.font = c(3, "black", "bold")
+  ) +
+  labs(
+    title = "Dispatch Reasons Associated with NON Overlapping Calls",
+    fill = "reasons"
+  ) +
+  theme_void()
+
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  count(classification)
+
+```
+
+```{r}
+master_no_transfer |>
+  ggplot(aes(x = total_event_duration, fill = isBeforeOverlap)) +
+  geom_histogram(binwidth = 10, position = "fill")+
+  scale_x_continuous(
+    limits = c(0, 300)
+  )
+
+
+master_no_transfer |>
+  ggplot(aes(x = total_event_duration, fill = isBeforeOverlap)) +
+  geom_histogram(binwidth = 5, position = "stack")+
+  scale_x_continuous(
+    limits = c(0, 300)
+  )
+
+master_no_transfer |>
+  ggplot(aes(x = total_event_duration, fill = isBeforeTurnover)) +
+  geom_histogram(binwidth = 20, position = "fill")+
+  scale_x_continuous(
+    limits = c(0, 300)
+  )
+
+master_no_transfer |>
+  ggplot(aes(x = total_event_duration, fill = isBeforeTurnover)) +
+  geom_histogram(binwidth = 5, position = "stack")+
+  scale_x_continuous(
+    limits = c(0, 300)
+  )
+
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  filter(isBeforeOverlap == "YES")|> view()
+
+master_no_transfer |>
+    filter(lubridate::year(date) == 2026,
+         !is.na(isBeforeOverlap),
+         !is.na(`Disposition Destination Full Address`)) |>
+  ggplot(aes(x = `Disposition Destination Full Address`, fill = isBeforeOverlap)) + 
+  geom_bar(position = "fill")+
+  scale_fill_manual(
+      values = c(
+    "YES" = "#C44E52",
+    "NO" = "#00538f"
+  )
+  ) +
+  scale_x_discrete(
+    labels = c(
+      "115 PORTER DR MIDDLEBURY VT 05753" = "PORTER",
+      "111 COLCHESTER AVE BURLINGTON VT 05401" = "UVM"
+    )
+  )+
+  labs(title = "2026 Percent of Overlapping Calls, by Destination",
+       y = "Percent (%)",
+       fill = "Call Before Overlap?") +
+  theme(
+    plot.title = element_text(size = 22),
+    axis.title = element_text(size = 18),
+    axis.text = element_text(size = 15),
+    legend.title = element_text(size = 16),
+    legend.text = element_text(size = 14)
+  )+
+  theme_minimal()
+
+
+master_no_transfer |>
+    filter(lubridate::year(date) == 2026,
+         !is.na(isBeforeTurnover),
+         !is.na(`Disposition Destination Full Address`)) |>
+  ggplot(aes(x = `Disposition Destination Full Address`, fill = isBeforeTurnover)) + 
+  geom_bar(position = "fill")+
+  scale_fill_manual(
+      values = c(
+    "YES" = "#C44E52",
+    "NO" = "#00538f"
+  )
+  ) +
+  scale_x_discrete(
+    labels = c(
+      "115 PORTER DR MIDDLEBURY VT 05753" = "PORTER",
+      "111 COLCHESTER AVE BURLINGTON VT 05401" = "UVM"
+    )
+  )+
+  labs(title = "2026 Percent Calls before Turnovers, by Destination",
+       y = "Percent (%)",
+       fill = "Call Before Turnover?") +
+  theme(
+    plot.title = element_text(size = 22),
+    axis.title = element_text(size = 18),
+    axis.text = element_text(size = 15),
+    legend.title = element_text(size = 16),
+    legend.text = element_text(size = 14)
+  )+
+  theme_minimal()
+
+
+ggsave("dest.png", width = 5, height = 5, dpi = 300, bg = "white")
+
+master_no_transfer |>
+    filter(lubridate::year(date) == 2026,
+         !is.na(isBeforeOverlap),
+         !is.na(`Disposition Destination Full Address`)) |>
+  ggplot(aes(x = `Disposition Destination Full Address`, fill = isBeforeOverlap)) + 
+  geom_bar(position = "stack")
+
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  count(isBeforeOverlap, `Disposition Destination Full Address`) |>
+  view()
+
+test_data <- master_no_transfer |>
+  filter(
+    lubridate::year(date) == 2026,
+    !is.na(isBeforeOverlap),
+    !is.na(`Disposition Destination Full Address`)
+  )
+
+destination_table <- table(
+  test_data$isBeforeOverlap,
+  test_data$`Disposition Destination Full Address`
+)
+
+test_data2 <- master_no_transfer |>
+  filter(
+    lubridate::year(date) == 2026,
+    !is.na(isBeforeTurnover),
+    !is.na(`Disposition Destination Full Address`)
+  )
+
+destination_table2 <- table(
+  test_data2$isBeforeTurnover,
+  test_data2$`Disposition Destination Full Address`
+)
+
+
+destination_table2
+
+master_no_transfer |>
+  filter(
+    lubridate::year(date) == 2026) |>
+  view()
+
+chisq.test(destination_table)
+chisq.test(destination_table2)
+
+37/(250+37)
+20/(20+280)
+
+17/(284+17)
+17/(296+17)
+
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  ggplot(aes(x = `Disposition Destination Full Address`, fill = isBeforeOverlap)) + 
+  geom_bar(position = "stack")
+
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  ggplot(aes(x = `Disposition Destination Full Address`, fill = isBeforeTurnover)) + 
+  geom_bar(position = "stack")
+
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  ggplot(aes(x = `Disposition Destination Full Address`, fill = isBeforeTurnover)) + 
+  geom_bar(position = "fill")
+
+master_no_transfer |>
+  filter(lubridate::year(date) == 2026) |>
+  ggplot(aes(x = `Disposition Destination Full Address`, fill = isBeforeOverlapOrTurnover)) + 
+  geom_bar(position = "fill")
+
+master_no_transfer |>
+  filter(classification == "TURNED OVER")|>
+  view()
+
+master__transfer |>
+  ggplot(aes(x = `Disposition Destination Full Address`)) + 
+  geom_bar(position = "fill")
+
+master_no_transfer |>
+  filter(classification == "TURNED OVER") |>
+  view()
+
+master_no_transfer |>
+  filter((same_unit_as_last_no_transfer) == "NO" & 
+      (time_between_last_call_no_transfer) <= 10) |>
+  view()
+
+p1 <- master_no_transfer |>
+  ggplot(aes(x = total_event_duration, fill = isBeforeOverlap)) +
+  geom_histogram(binwidth = 10, position = "fill") +
+  scale_x_continuous(
+    limits = c(0, 300)
+  ) +
+  scale_fill_manual(
+      values = c(
+    "YES" = "#C44E52",
+    "NO" = "#00538f"
+  )
+  ) +
+  labs(
+    title = "Proportion of Calls before Overlaps, by Duration",
+    x = "Duration (mins)",
+    y = "Propotion of Calls",
+    fill = "Call Before Overlap?"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 22),
+    axis.title = element_text(size = 18),
+    axis.text = element_text(size = 15),
+    legend.title = element_text(size = 16),
+    legend.text = element_text(size = 14)
+  )
+p1
+
+ggsave("dist.png", width = 8, height = 4, dpi = 300, bg = "white")
+
+p2 <- master_no_transfer |>
+  ggplot(aes(x = dispatch_destination, fill = `EMS Shift (itResponse.005)`))+
+  geom_histogram(binwidth = 5)+
+  scale_x_continuous(
+  limits = c(0, 300)
+  )+
+  scale_fill_manual(
+      values = c(
+    "911 Night" = "#C44E52",
+    "911 Day" = "#00538f",
+    "No Shift (Second Call)" = "#E3A018",
+    "No Shift (Second Call/Call-In Transfer)" = "#6A5D9E",
+    "Event/Standby" = "#56B4A9"
+  )
+  ) +
+  labs(title = "Distribution of Time between Unit Dispatched to Patient Arrives at Destination",
+       x = "Duration (mins)",
+    y = "Number of Calls"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 22),
+    axis.title = element_text(size = 18),
+    axis.text = element_text(size = 15),
+    legend.title = element_text(size = 16),
+    legend.text = element_text(size = 14)
+  )
+
+p3 <- master_no_transfer |>
+  ggplot(aes(x = ready, fill = `EMS Shift (itResponse.005)`))+
+  geom_histogram(binwidth = 5)+
+  scale_x_continuous(
+  limits = c(0, 300)
+  )+
+  scale_fill_manual(
+  values = c(
+    "911 Night" = "#C44E52",
+    "911 Day" = "#00538f",
+    "No Shift (Second Call)" = "#E3A018",
+    "No Shift (Second Call/Call-In Transfer)" = "#6A5D9E",
+    "Event/Standby" = "#56B4A9"
+  )
+)+
+  labs(title = "Distribution of Duration of Patient Arrives at Destination to Unit Ready Again",
+       x = "Duration (mins)",
+    y = "Number of Calls"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 22),
+    axis.title = element_text(size = 18),
+    axis.text = element_text(size = 15),
+    legend.title = element_text(size = 16),
+    legend.text = element_text(size = 14)
+  )
+
+p3
+library(patchwork)
+
+
+ps <- p1/p2/p3
+
+ps
+```
